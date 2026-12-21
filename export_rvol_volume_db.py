@@ -228,6 +228,9 @@ def _fetch_day_volume(
             break
         except Exception as e:
             last_err = e
+            # Error 162 "HMDS query returned no data" — у тикера нет баров за этот день.
+            if "returned no data" in str(e).lower():
+                return {}
             if attempt == 1 and "pacing" in str(e).lower():
                 print("pacing, ждём 60с...")
                 time.sleep(60)
@@ -283,9 +286,10 @@ def _fill_symbol(
         except Exception as e:
             print(f"FAIL: {e}")
             continue
-        print(f"{len(day_vol)} bars")
         if not day_vol:
+            print("no data — skip day")
             continue
+        print(f"{len(day_vol)} bars")
         _replace_day(conn, symbol, day, day_vol)
 
 
