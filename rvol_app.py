@@ -13,7 +13,7 @@
 Открыть: http://127.0.0.1:8787/t/NVDA
 
 В Excel:
-  =ГИПЕРССЫЛКА("http://127.0.0.1:8787/t/"&L2;"RVOL")
+  =ГИПЕРССЫЛКА("http://127.0.0.1:8787/t/"&L2&"?day="&ТЕКСТ(СЕГОДНЯ(),"YYYY-MM-DD"))
 """
 from __future__ import annotations
 

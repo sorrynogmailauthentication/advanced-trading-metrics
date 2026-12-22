@@ -1,9 +1,6 @@
 """
 RTH 1m volume → rvol_volume.sqlite.
 
-Копия export_rvol_volume.py: те же минуты 09:30..15:59 ET, но в базу,
-чтобы повторный запуск не качал уже полный день.
-
 День качаем снова, если по тикеру в базе больше 0 и меньше 390 баров
 (обрыв, раннее закрытие). 0 баров — дня нет, тоже качаем.
 390 и больше — пропускаем. Текущий день ET не качаем, кроме запуска с --today.
@@ -11,9 +8,11 @@ RTH 1m volume → rvol_volume.sqlite.
 Тикеры без --symbol: QQQ + список из Лист2!L (tikers.py).
 
   python export_rvol_volume_db.py
+  python export_rvol_volume_db.py --days 120
   python export_rvol_volume_db.py --symbol NVDA --days 90
   python export_rvol_volume_db.py --to-excel
   python export_rvol_volume_db.py --to-excel --symbol NVDA
+  python export_rvol_volume_db.py --today
 
 --to-excel пишет лист с именем тикера: 90 последних непустых дней,
 сетка как у export_rvol_volume.py. К IBKR не подключается.
@@ -107,7 +106,7 @@ def _connect_ib() -> IB:
             return ib
         except Exception as e:
             print(f"port {port}: {e}")
-    raise RuntimeError("Не удалось подключиться к TWS/Gateway (7496/7497)")
+    raise RuntimeError("Could not connect to TWS/Gateway (7496/7497)")
 
 
 def _db() -> sqlite3.Connection:
@@ -226,7 +225,7 @@ def _fetch_day_volume(
             )
             if not bars and (time.perf_counter() - started) >= HIST_TIMEOUT - 1:
                 raise TimeoutError(
-                    f"IBKR не ответил на historical data за {HIST_TIMEOUT}с "
+                    f"IBKR did not respond to historical data within {HIST_TIMEOUT}s "
                     f"({session_day.isoformat()})"
                 )
             last_err = None
@@ -237,7 +236,7 @@ def _fetch_day_volume(
             if "returned no data" in str(e).lower():
                 return {}
             if attempt == 1 and "pacing" in str(e).lower():
-                print("pacing, ждём 60с...")
+                print("pacing, waiting 60s...")
                 time.sleep(60)
                 continue
             raise
@@ -289,7 +288,7 @@ def _fill_symbol(
         except TimeoutError as e:
             print(f"FAIL: {e}")
             raise SystemExit(
-                "HMDS не отдаёт бары. Перезапусти TWS и запусти скрипт снова."
+                "HMDS is not returning bars. Restart TWS and run the script again."
             ) from e
         except Exception as e:
             print(f"FAIL: {e}")
@@ -382,7 +381,7 @@ def _export_excel(conn: sqlite3.Connection, symbols: list[str]) -> None:
     for symbol in symbols:
         days = _nonempty_days(conn, symbol, EXCEL_DAYS)
         if not days:
-            print(f"{symbol}: в базе нет дней, лист не пишу")
+            print(f"{symbol}: no days in the database, sheet not written")
             continue
         volume = _load_volume(conn, symbol, days)
         _write_excel(symbol, minutes, days, volume)
@@ -402,7 +401,7 @@ def main() -> None:
         else _all_symbols()
     )
     if not symbols:
-        raise SystemExit(f"Список тикеров пуст — открой {BOOK} и заполни Лист2!L")
+        raise SystemExit(f"Ticker list is empty — open {BOOK} and fill Лист2!L")
 
     conn = _db()
     try:
@@ -413,10 +412,10 @@ def main() -> None:
         today = datetime.now(ET).date()
         days = [today] if args.today else _session_days(today, args.days)
         if not days:
-            raise SystemExit(f"Нет прошлых будней в окне {args.days} дней до {today.isoformat()}.")
+            raise SystemExit(f"No past weekdays in the {args.days}-day window before {today.isoformat()}.")
         print(
             f"{len(symbols)} tickers, {days[0].isoformat()}..{days[-1].isoformat()} "
-            f"({len(days)} будней), пауза {PACE_SEC}с между запросами к IBKR"
+            f"({len(days)} weekdays), pause {PACE_SEC}s between IBKR requests"
         )
         print(f"DB {DB_PATH}")
         ib = _connect_ib()
