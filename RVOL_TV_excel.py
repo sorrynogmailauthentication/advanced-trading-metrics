@@ -20,7 +20,7 @@ from tikers import load_tickers_from_excel
 
 load_dotenv()
 
-CHROMIUM_VERSION = 155
+CHROMIUM_VERSION = 159
 SCREENER_URL = os.getenv(
     "SCREENER_URL",
     "https://www.tradingview.com/screener/YOUR_SCREENER_ID/",

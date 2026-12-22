@@ -40,6 +40,11 @@ CORR_BENCHMARK = "QQQ"
 CORR_CLOSE_START = "O"
 CORR_CLOSE_END = "AQ"
 CORR_VOL_START = "DX"
+# Суммарный объём с начала RTH (09:30) до --end, под тикером из строки 1.
+CORR_TOTAL_VOL_START = "FC"
+CORR_TOTAL_VOL_END = "GC"
+CORR_TOTAL_VOL_ROW = 7
+SESSION_START = dtime(9, 30)
 HOST = "127.0.0.1"
 PORT = 7496  # 7496=live TWS, 7497=paper/Gateway
 CLIENT_ID = 94
@@ -171,6 +176,26 @@ def _series_from_bars(
     return out
 
 
+def _session_volume_to_end(bars, *, session_day: date, t1: dtime) -> float | None:
+    """Объём с 09:30 до t1 включительно по минутным барам того же запроса."""
+    total = 0.0
+    seen = False
+    for bar in bars or []:
+        key = _norm_bar_ts(bar.date)
+        if key.date() != session_day:
+            continue
+        if not (SESSION_START <= key.time() <= t1):
+            continue
+        vol = float(bar.volume)
+        if vol < 0:
+            continue
+        total += vol
+        seen = True
+    if not seen:
+        return None
+    return int(total) if total.is_integer() else total
+
+
 def _fetch_all(
     ib: IB,
     ordered: list[str],
@@ -180,7 +205,10 @@ def _fetch_all(
     t0: dtime,
     t1: dtime,
     duration: str = "1 D",
-) -> dict[str, dict[datetime, tuple[float, float]]]:
+) -> tuple[
+    dict[str, dict[datetime, tuple[float, float]]],
+    dict[str, float | None],
+]:
     # Ошибка запроса (в т.ч. pacing 162) приходит исключением по этому символу,
     # а не пустым набором баров.
     ib.RaiseRequestErrors = True
@@ -192,12 +220,14 @@ def _fetch_all(
         )
     )
     series: dict[str, dict[datetime, tuple[float, float]]] = {}
+    totals: dict[str, float | None] = {}
     ready: list[Stock] = []
     for sym, contract, result in zip(ordered, contracts, qualified):
         if isinstance(result, Exception) or not result:
             err = result if isinstance(result, Exception) else "contract not qualified"
             print(f"{sym} FAIL: {err}")
             series[sym] = {}
+            totals[sym] = None
             continue
         ready.append(contract)
 
@@ -217,13 +247,17 @@ def _fetch_all(
                 timeout=HIST_TIMEOUT,
             )
         except Exception as e:
-            return sym, {}, f"FAIL ({time.perf_counter() - started:.1f}s): {e}"
+            elapsed = time.perf_counter() - started
+            if "returned no data" in str(e).lower():
+                return sym, {}, None, f"NO DATA ({elapsed:.1f}s) — skip {session_day.isoformat()}"
+            return sym, {}, None, f"FAIL ({elapsed:.1f}s): {e}"
         elapsed = time.perf_counter() - started
         # Timeout в ib_insync: cancel + пустой список баров (не исключение).
         if not bars and elapsed >= HIST_TIMEOUT - 0.5:
-            return sym, {}, f"TIMEOUT ({elapsed:.1f}s) — empty, continue"
+            return sym, {}, None, f"TIMEOUT ({elapsed:.1f}s) — empty, continue"
         out = _series_from_bars(bars, session_day=session_day, t0=t0, t1=t1)
-        return sym, out, f"{len(out)} bars ({elapsed:.1f}s)"
+        total = _session_volume_to_end(bars, session_day=session_day, t1=t1)
+        return sym, out, total, f"{len(out)} bars ({elapsed:.1f}s)"
 
     n_waves = (len(ready) + WAVE_SIZE - 1) // WAVE_SIZE if ready else 0
     for wave, start in enumerate(range(0, len(ready), WAVE_SIZE), start=1):
@@ -237,10 +271,11 @@ def _fetch_all(
             if isinstance(item, Exception):
                 print(f"  FAIL: {item}")
                 continue
-            sym, data, note = item
+            sym, data, total, note = item
             series[sym] = data
+            totals[sym] = total
             print(f"  {sym} {note}")
-    return series
+    return series, totals
 
 
 def _row_for_minute(
@@ -330,6 +365,26 @@ def _write_block(
             sheet.range(f"{data_col}2:{end_col}{n_rows}").number_format = "#,##0"
 
 
+def _write_total_volume(sheet, totals: dict[str, float | None]) -> None:
+    """Пишет итог под тикером из FC1:GC1, чтобы порядок колонок совпал с заголовками."""
+    headers = sheet.range(
+        f"{CORR_TOTAL_VOL_START}1:{CORR_TOTAL_VOL_END}1"
+    ).value
+    if not isinstance(headers, list):
+        headers = [headers]
+    row = []
+    for header in headers:
+        symbol = str(header).strip().upper() if header not in (None, "") else ""
+        row.append(totals.get(symbol) if symbol else None)
+    target = (
+        f"{CORR_TOTAL_VOL_START}{CORR_TOTAL_VOL_ROW}:"
+        f"{CORR_TOTAL_VOL_END}{CORR_TOTAL_VOL_ROW}"
+    )
+    sheet.range(target).value = None
+    sheet.range(f"{CORR_TOTAL_VOL_START}{CORR_TOTAL_VOL_ROW}").value = [row]
+    sheet.range(target).number_format = "#,##0"
+
+
 def _export_block(
     ib: IB,
     *,
@@ -346,7 +401,7 @@ def _export_block(
 ) -> int:
     ordered = _ordered_symbols(benchmark, tickers)
     print(f"{sheet_name} {benchmark}: {', '.join(ordered)}")
-    series = _fetch_all(
+    series, totals = _fetch_all(
         ib, ordered, session_day=session_day, end_dt=end_dt, t0=t0, t1=t1
     )
     all_times = sorted({t for d in series.values() for t in d})
@@ -367,11 +422,14 @@ def _export_block(
     try:
         _write_block(sheet, ordered, close_rows, start_col, end_col)
         _write_block(sheet, ordered, vol_rows, vol_start, vol_end, volume=True)
+        _write_total_volume(sheet, totals)
     finally:
         _resume_excel(sheet, state)
     print(
         f"Wrote {len(close_rows)} rows -> {BOOK}/{sheet_name} "
-        f"closes {start_col}, volume {vol_start}:{vol_end}"
+        f"closes {start_col}, volume {vol_start}:{vol_end}, "
+        f"session volume {CORR_TOTAL_VOL_START}{CORR_TOTAL_VOL_ROW}:"
+        f"{CORR_TOTAL_VOL_END}{CORR_TOTAL_VOL_ROW}"
     )
     return len(close_rows)
 

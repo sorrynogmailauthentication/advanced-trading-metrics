@@ -260,13 +260,16 @@ def _fill_symbol(
     contract = Stock(symbol, "SMART", "USD")
     ib.qualifyContracts(contract)
     requested = 0
+    skip_pace = False
     for i, day in enumerate(days):
         have = _bar_count(conn, symbol, day)
         if have >= FULL_DAY_BARS:
             print(f"  {day.isoformat()} skip ({have} bars)")
             continue
-        if requested:
+        # После "HMDS query returned no data" следующий запрос без паузы PACE_SEC.
+        if requested and not skip_pace:
             time.sleep(PACE_SEC)
+        skip_pace = False
         requested += 1
         why = "fetch" if have == 0 else f"refetch, have {have}"
         print(
@@ -288,6 +291,7 @@ def _fill_symbol(
             continue
         if not day_vol:
             print("no data — skip day")
+            skip_pace = True
             continue
         print(f"{len(day_vol)} bars")
         _replace_day(conn, symbol, day, day_vol)
