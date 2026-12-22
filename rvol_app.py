@@ -1,5 +1,13 @@
 """
-Локальный график RVOL: IB сверху, TV снизу, общая временная шкала.
+Локальные графики RVOL по минутному объёму из rvol_volume.sqlite.
+
+Три графика на тикер:
+  1. RVOL последних 5 минут к тем же 5 минутам за 90 предыдущих сессий
+  2. то же за 14 предыдущих сессий
+  3. RVOL с начала сессии (09:30) до текущей минуты к тому же интервалу
+     за 90 предыдущих сессий
+
+Неполные дни, кроме сегодняшнего дня ET, в расчёт базы не входят.
 
 Запуск:  uvicorn rvol_app:app --reload --port 8787
 Открыть: http://127.0.0.1:8787/t/NVDA
@@ -9,168 +17,351 @@
 """
 from __future__ import annotations
 
-from datetime import date
+import sqlite3
+import subprocess
+import sys
+import threading
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Query
-from fastapi.responses import HTMLResponse
-from dotenv import load_dotenv
+from fastapi.responses import HTMLResponse, JSONResponse
 
-load_dotenv()
+APP_DIR = Path(__file__).resolve().parent
+DB_PATH = APP_DIR / "rvol_volume.sqlite"
+EXPORT_SCRIPT = APP_DIR / "export_rvol_volume_db.py"
+EXPORT_LOG = APP_DIR / "rvol_today_export.log"
 
-from rvol_db import (  # noqa: E402
-    adjacent_day_with_data,
-    ensure_schema,
-    fetch_aligned_series,
-    list_tickers_today_any,
-)
+ET = ZoneInfo("America/New_York")
+FULL_DAY_BARS = 390
+SESSION_MINUTES = 390
+FIVE_MIN = 5
+BASE_90 = 90
+BASE_14 = 14
 
-app = FastAPI(title="RVOL history")
-REFRESH_MS = 1_000
+app = FastAPI(title="RVOL volume")
+REFRESH_MS = 5_000
 WINDOW_MINUTES = 60
+DAY_STORAGE_KEY = "rvol_selected_day"
 
-ensure_schema()
+_export_lock = threading.Lock()
+_export_proc: subprocess.Popen | None = None
+_export_started: str | None = None
+
+
+def _today_et() -> date:
+    return datetime.now(ET).date()
+
+
+def _connect() -> sqlite3.Connection:
+    return sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True)
+
+
+def _minute_labels() -> list[str]:
+    start = datetime(2000, 1, 1, 9, 30)
+    return [(start + timedelta(minutes=i)).strftime("%H:%M") for i in range(SESSION_MINUTES)]
+
+
+LABELS = _minute_labels()
+MINUTE_INDEX = {label: i for i, label in enumerate(LABELS)}
 
 
 def _parse_day(value: Optional[str]) -> Optional[date]:
     if not value:
         return None
-    return date.fromisoformat(value.strip()[:10])
+    try:
+        return date.fromisoformat(value.strip()[:10])
+    except ValueError:
+        return None
 
 
-DAY_STORAGE_KEY = "rvol_selected_day"
+def list_tickers() -> list[str]:
+    if not DB_PATH.exists():
+        return []
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT symbol FROM minute_volume ORDER BY symbol"
+        ).fetchall()
+    return [r[0] for r in rows]
 
 
-@app.get("/", response_class=HTMLResponse)
-def index():
-    tickers = list_tickers_today_any()
-    links = "".join(
-        f'<li><a class="tlink" href="/t/{t}" data-ticker="{t}">{t}</a></li>' for t in tickers
-    ) or "<li>(no tickers yet)</li>"
-    return f"""<!DOCTYPE html>
+def _load_days(symbol: str) -> dict[str, list[Optional[float]]]:
+    """session_date -> объём по 390 минутам; пропуск минуты = None."""
+    days: dict[str, list[Optional[float]]] = {}
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT session_date, minute, volume
+            FROM minute_volume
+            WHERE symbol = ?
+            ORDER BY session_date, minute
+            """,
+            (symbol,),
+        )
+        for session_date, minute, volume in rows:
+            idx = MINUTE_INDEX.get(minute)
+            if idx is None:
+                continue
+            series = days.get(session_date)
+            if series is None:
+                series = [None] * SESSION_MINUTES
+                days[session_date] = series
+            series[idx] = float(volume)
+    return days
+
+
+def _bar_count(series: list[Optional[float]]) -> int:
+    return sum(1 for v in series if v is not None)
+
+
+def _usable_baseline_day(day: str, series: list[Optional[float]], today: date) -> bool:
+    if day == today.isoformat():
+        return _bar_count(series) > 0
+    return _bar_count(series) >= FULL_DAY_BARS
+
+
+def _window_sum(series: list[Optional[float]], start: int, end: int) -> Optional[float]:
+    total = 0.0
+    seen = False
+    for i in range(start, end + 1):
+        v = series[i]
+        if v is None:
+            continue
+        total += v
+        seen = True
+    return total if seen else None
+
+
+def _ratio(current: Optional[float], baseline: list[float]) -> Optional[float]:
+    if current is None or not baseline:
+        return None
+    avg = sum(baseline) / len(baseline)
+    if avg <= 0:
+        return None
+    return current / avg
+
+
+def _series_for_day(symbol: str, selected: date) -> dict:
+    days = _load_days(symbol)
+    today = _today_et()
+    selected_key = selected.isoformat()
+    current = days.get(selected_key)
+
+    prior_keys = [
+        day
+        for day in sorted(days)
+        if day < selected_key and _usable_baseline_day(day, days[day], today)
+    ]
+    base90 = [days[day] for day in prior_keys[-BASE_90:]]
+    base14 = [days[day] for day in prior_keys[-BASE_14:]]
+
+    rvol_5_90: list[Optional[float]] = []
+    rvol_5_14: list[Optional[float]] = []
+    rvol_session: list[Optional[float]] = []
+    labels: list[str] = []
+
+    if current is not None:
+        last = max((i for i, v in enumerate(current) if v is not None), default=-1)
+        for i in range(last + 1):
+            labels.append(LABELS[i])
+            start5 = max(0, i - FIVE_MIN + 1)
+            cur5 = _window_sum(current, start5, i) if current[i] is not None else None
+            cur_cum = _window_sum(current, 0, i) if current[i] is not None else None
+
+            hist5_90 = [
+                s for s in (_window_sum(day, start5, i) for day in base90) if s is not None
+            ]
+            hist5_14 = [
+                s for s in (_window_sum(day, start5, i) for day in base14) if s is not None
+            ]
+            hist_cum = [
+                s for s in (_window_sum(day, 0, i) for day in base90) if s is not None
+            ]
+            rvol_5_90.append(_ratio(cur5, hist5_90))
+            rvol_5_14.append(_ratio(cur5, hist5_14))
+            rvol_session.append(_ratio(cur_cum, hist_cum))
+
+    return {
+        "ticker": symbol,
+        "day": selected_key,
+        "labels": labels,
+        "rvol_5_90": rvol_5_90,
+        "rvol_5_14": rvol_5_14,
+        "rvol_session": rvol_session,
+        "baseline_90": len(base90),
+        "baseline_14": len(base14),
+        "bars": _bar_count(current) if current is not None else 0,
+    }
+
+
+def adjacent_day(symbol: str, selected: date, direction: int) -> Optional[str]:
+    days = sorted(_load_days(symbol))
+    key = selected.isoformat()
+    if direction < 0:
+        prev = [d for d in days if d < key]
+        return prev[-1] if prev else None
+    nxt = [d for d in days if d > key]
+    return nxt[0] if nxt else None
+
+
+def _latest_day(symbol: str) -> Optional[str]:
+    days = sorted(_load_days(symbol))
+    return days[-1] if days else None
+
+
+INDEX_HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>RVOL</title>
 <style>
-  body{{font:12px system-ui;margin:8px;background:#111;color:#ddd}}
-  a{{color:#8ab4f8}} ul{{padding-left:16px;margin:4px 0}}
+  body{font:12px system-ui;margin:8px;background:#111;color:#ddd}
+  a{color:#8ab4f8} ul{padding-left:16px;margin:4px 0}
+  button{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:3px;padding:4px 8px;cursor:pointer}
+  #export-status{color:#aaa;margin-left:8px}
 </style></head>
 <body>
-<ul>{links}</ul>
+<p>
+  <button type="button" id="export-today">Загрузить объём за сегодня</button>
+  <span id="export-status"></span>
+</p>
+<ul>__LINKS__</ul>
 <script>
-  const KEY = {DAY_STORAGE_KEY!r};
-  function todayStr() {{
+  const KEY = "__KEY__";
+  function todayStr() {
     const d = new Date();
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return y + '-' + m + '-' + day;
-  }}
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
   const saved = localStorage.getItem(KEY) || todayStr();
-  for (const a of document.querySelectorAll('a.tlink')) {{
+  for (const a of document.querySelectorAll('a.tlink')) {
     a.href = '/t/' + encodeURIComponent(a.dataset.ticker) + '?day=' + encodeURIComponent(saved);
-  }}
+  }
+  __EXPORT_JS__
 </script>
 </body></html>"""
 
 
-@app.get("/t/{ticker}", response_class=HTMLResponse)
-def ticker_chart(ticker: str, day: Optional[str] = Query(None)):
-    ticker = ticker.strip().upper()
-    # server default = today; client may override from localStorage
-    selected = _parse_day(day) or date.today()
-    initial_day = selected.isoformat()
-    has_url_day = "true" if _parse_day(day) is not None else "false"
-    return f"""<!DOCTYPE html>
+EXPORT_JS = """
+  const exportBtn = document.getElementById('export-today');
+  const exportStatus = document.getElementById('export-status');
+  async function pollExport() {
+    try {
+      const r = await fetch('/api/export-today');
+      const j = await r.json();
+      if (j.running) {
+        exportBtn.disabled = true;
+        exportStatus.textContent = 'идёт загрузка за сегодня…';
+        setTimeout(pollExport, 2000);
+      } else {
+        exportBtn.disabled = false;
+        if (j.returncode == null) exportStatus.textContent = j.message || '';
+        else if (j.returncode === 0) {
+          exportStatus.textContent = 'загрузка за сегодня завершена';
+          if (typeof refresh === 'function') refresh();
+        } else {
+          exportStatus.textContent = 'загрузка завершилась с ошибкой, код ' + j.returncode + '. ' + (j.tail || '');
+        }
+      }
+    } catch (e) {
+      exportStatus.textContent = 'не удалось проверить загрузку';
+    }
+  }
+  exportBtn.addEventListener('click', async () => {
+    exportBtn.disabled = true;
+    exportStatus.textContent = 'запуск…';
+    try {
+      const r = await fetch('/api/export-today', {method: 'POST'});
+      const j = await r.json();
+      exportStatus.textContent = j.message || '';
+    } catch (e) {
+      exportStatus.textContent = 'не удалось запустить загрузку';
+    }
+    pollExport();
+  });
+  pollExport();
+"""
+
+
+TICKER_HTML = r"""<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>{ticker} RVOL</title>
+  <title>__TICKER__ RVOL</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
   <style>
-    * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-    html, body {{ width: 100%; height: 100%; overflow: hidden; background: #111; color: #ccc; }}
-    body {{ font: 12px/1.2 system-ui, sans-serif; }}
-    #wrap {{
-      width: 440px; height: 380px;
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #111; color: #ccc; }
+    body { font: 12px/1.2 system-ui, sans-serif; }
+    #wrap {
+      width: 440px; height: 560px;
       display: flex; flex-direction: column;
       padding: 2px 6px 4px 2px;
-    }}
-    .toolbar {{
-      flex: 0 0 20px;
+    }
+    .toolbar {
+      flex: 0 0 22px;
       display: flex; align-items: center; gap: 4px;
       padding: 0 2px 2px 2px;
-    }}
-    .toolbar a.home {{
-      color: #8ab4f8; text-decoration: none; font-size: 11px;
-      margin-right: 4px; line-height: 18px;
-    }}
-    .toolbar a.home:hover {{ color: #fff; }}
-    .toolbar button {{
+    }
+    .toolbar a.home { color: #8ab4f8; text-decoration: none; font-size: 11px; margin-right: 4px; }
+    .toolbar button {
       background: #2a2a2a; color: #ccc; border: 1px solid #444;
-      width: 22px; height: 18px; line-height: 16px; cursor: pointer;
-      border-radius: 3px; font-size: 12px; padding: 0;
-    }}
-    .toolbar button:hover {{ background: #3a3a3a; color: #fff; }}
-    .toolbar button:disabled {{ opacity: 0.35; cursor: default; }}
-    #day {{
+      height: 18px; line-height: 16px; cursor: pointer;
+      border-radius: 3px; font-size: 11px; padding: 0 5px;
+    }
+    .toolbar button:hover { background: #3a3a3a; color: #fff; }
+    .toolbar button:disabled { opacity: 0.45; cursor: default; }
+    #day {
       background: #1a1a1a; color: #ddd; border: 1px solid #444;
-      border-radius: 3px; height: 18px; font: 11px system-ui;
-      padding: 0 4px; color-scheme: dark;
-    }}
-    .pane {{
-      flex: 1 1 0; min-height: 0;
-      display: flex; flex-direction: column;
-    }}
-    .head {{
-      display: flex; justify-content: space-between; align-items: baseline;
-      flex: 0 0 16px; padding: 0 2px;
-    }}
-    .sym {{ font-weight: 700; color: #eee; font-size: 12px; }}
-    .meta {{ color: #777; font-size: 11px; }}
-    .box {{ flex: 1 1 auto; min-height: 0; position: relative; }}
-    canvas {{ width: 100% !important; height: 100% !important; cursor: crosshair; }}
-    #hbar {{
-      flex: 0 0 14px;
-      margin: 2px 2px 0 28px;
-      overflow-x: auto;
-      overflow-y: hidden;
-      background: #1a1a1a;
-    }}
-    #hbar::-webkit-scrollbar {{ height: 10px; }}
-    #hbar::-webkit-scrollbar-track {{ background: #1a1a1a; }}
-    #hbar::-webkit-scrollbar-thumb {{ background: #555; border-radius: 5px; }}
-    #hbar::-webkit-scrollbar-thumb:hover {{ background: #777; }}
-    #hbar-inner {{ height: 1px; width: 100%; }}
+      border-radius: 3px; height: 18px; font: 11px system-ui; padding: 0 4px; color-scheme: dark;
+    }
+    #export-status { color: #888; font-size: 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .pane { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+    .head { display: flex; justify-content: space-between; align-items: baseline; flex: 0 0 16px; padding: 0 2px; }
+    .sym { font-weight: 700; color: #eee; font-size: 12px; }
+    .meta { color: #aaa; font-size: 11px; }
+    .box { flex: 1 1 auto; min-height: 0; position: relative; }
+    canvas { width: 100% !important; height: 100% !important; cursor: crosshair; }
+    #hbar { flex: 0 0 14px; margin: 2px 2px 0 28px; overflow-x: auto; overflow-y: hidden; background: #1a1a1a; }
+    #hbar::-webkit-scrollbar { height: 10px; }
+    #hbar::-webkit-scrollbar-track { background: #1a1a1a; }
+    #hbar::-webkit-scrollbar-thumb { background: #555; border-radius: 5px; }
+    #hbar-inner { height: 1px; width: 100%; }
   </style>
 </head>
 <body>
   <div id="wrap">
     <div class="toolbar">
       <a class="home" href="/" title="All tickers">← all</a>
-      <button type="button" id="prev-day" title="Previous day">‹</button>
-      <input type="date" id="day" value="{initial_day}">
-      <button type="button" id="next-day" title="Next day">›</button>
+      <button type="button" id="prev-day" title="Previous day" style="width:22px">‹</button>
+      <input type="date" id="day" value="__DAY__">
+      <button type="button" id="next-day" title="Next day" style="width:22px">›</button>
+      <button type="button" id="export-today" title="python export_rvol_volume_db.py --today">Сегодня</button>
+      <span id="export-status"></span>
     </div>
     <div class="pane">
-      <div class="head"><span class="sym">{ticker} · IB</span><span class="meta" id="meta-ib">…</span></div>
-      <div class="box"><canvas id="c-ib"></canvas></div>
+      <div class="head"><span class="sym">__TICKER__ · 5 мин / 90 сессий</span><span class="meta" id="meta-0">…</span></div>
+      <div class="box"><canvas id="c0"></canvas></div>
     </div>
     <div class="pane">
-      <div class="head"><span class="sym">{ticker} · TV</span><span class="meta" id="meta-tv">…</span></div>
-      <div class="box"><canvas id="c-tv"></canvas></div>
+      <div class="head"><span class="sym">__TICKER__ · 5 мин / 14 сессий</span><span class="meta" id="meta-1">…</span></div>
+      <div class="box"><canvas id="c1"></canvas></div>
+    </div>
+    <div class="pane">
+      <div class="head"><span class="sym">__TICKER__ · с начала сессии / 90 сессий</span><span class="meta" id="meta-2">…</span></div>
+      <div class="box"><canvas id="c2"></canvas></div>
     </div>
     <div id="hbar"><div id="hbar-inner"></div></div>
   </div>
   <script>
-    const TICKER = {ticker!r};
-    const DAY_KEY = {DAY_STORAGE_KEY!r};
-    const HAS_URL_DAY = {has_url_day};
-    const REFRESH_MS = {REFRESH_MS};
-    const WINDOW = {WINDOW_MINUTES};
-    const Y_DEFAULT_MAX = 3;   // шкала 0..3 по умолчанию
-    const Y_HEADROOM = 1.05;   // небольшой запас, если значение > 3
+    const TICKER = __TICKER_JSON__;
+    const DAY_KEY = "__KEY__";
+    const HAS_URL_DAY = __HAS_URL_DAY__;
+    const REFRESH_MS = __REFRESH_MS__;
+    const WINDOW = __WINDOW__;
+    const Y_DEFAULT_MAX = 3;
+    const Y_HEADROOM = 1.05;
     const MIN_RANGE = 8;
     let followLive = true;
-    let initialView = true;  // только первый кадр → last hour
+    let initialView = true;
     let pointCount = 0;
     let hoverIdx = null;
     let syncingBar = false;
@@ -181,197 +372,128 @@ def ticker_chart(ticker: str, day: Optional[str] = Query(None)):
     const prevBtn = document.getElementById('prev-day');
     const nextBtn = document.getElementById('next-day');
 
-    function todayStr() {{
+    function todayStr() {
       const d = new Date();
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      return y + '-' + m + '-' + day;
-    }}
-
-    function isToday() {{
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
+    function isToday() {
       return (dayInput.value || todayStr()) === todayStr();
-    }}
-
-    function persistDay(day) {{
-      try {{ localStorage.setItem(DAY_KEY, day); }} catch (e) {{}}
+    }
+    function persistDay(day) {
+      try { localStorage.setItem(DAY_KEY, day); } catch (e) {}
       const url = new URL(window.location.href);
       url.searchParams.set('day', day);
       history.replaceState(null, '', url);
-    }}
-
-    function resolveInitialDay() {{
+    }
+    function resolveInitialDay() {
       if (HAS_URL_DAY && dayInput.value) return dayInput.value;
-      try {{
+      try {
         const saved = localStorage.getItem(DAY_KEY);
         if (saved) return saved;
-      }} catch (e) {{}}
-      return todayStr();
-    }}
-
+      } catch (e) {}
+      return __LATEST_JSON__ || todayStr();
+    }
     const bootDay = resolveInitialDay();
     dayInput.value = bootDay;
     persistDay(bootDay);
 
-    async function shiftDay(delta) {{
+    async function shiftDay(delta) {
       const cur = dayInput.value || todayStr();
-      try {{
-        const r = await fetch(
-          '/api/t/' + encodeURIComponent(TICKER) + '/adjacent'
-          + '?day=' + encodeURIComponent(cur)
-          + '&dir=' + (delta < 0 ? 'prev' : 'next')
-        );
-        if (r.ok) {{
+      try {
+        const r = await fetch('/api/t/' + encodeURIComponent(TICKER) + '/adjacent?day=' + encodeURIComponent(cur) + '&dir=' + (delta < 0 ? 'prev' : 'next'));
+        if (r.ok) {
           const j = await r.json();
-          if (j.day) {{
+          if (j.day) {
             dayInput.value = j.day;
             onDayChange();
-            return;
-          }}
-        }}
-      }} catch (e) {{}}
-      // fallback: ±1 calendar day
-      const d = new Date(cur + 'T12:00:00');
-      d.setDate(d.getDate() + delta);
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      const next = y + '-' + m + '-' + day;
-      if (next > todayStr()) return;
-      dayInput.value = next;
-      onDayChange();
-    }}
-
-    function onDayChange() {{
+          }
+        }
+      } catch (e) {}
+    }
+    function onDayChange() {
       initialView = true;
       followLive = true;
       persistDay(dayInput.value || todayStr());
       refresh();
       scheduleRefresh();
-    }}
-
+    }
     dayInput.addEventListener('change', onDayChange);
     prevBtn.addEventListener('click', () => shiftDay(-1));
     nextBtn.addEventListener('click', () => shiftDay(1));
 
-    function clamp(v, a, b) {{ return Math.max(a, Math.min(b, v)); }}
+    function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
 
-    function makeChart(canvasId, color) {{
-      return new Chart(document.getElementById(canvasId), {{
+    function makeChart(canvasId, color) {
+      return new Chart(document.getElementById(canvasId), {
         type: 'bar',
-        data: {{
-          labels: [],
-          datasets: [{{
-            data: [],
-            backgroundColor: color,
-            borderWidth: 0,
-            barPercentage: 0.85,
-            categoryPercentage: 0.9,
-            spanGaps: false,
-            skipNull: true
-          }}]
-        }},
-        options: {{
+        data: { labels: [], datasets: [{ data: [], backgroundColor: color, borderWidth: 0, barPercentage: 0.85, categoryPercentage: 0.9 }] },
+        options: {
           responsive: true,
           maintainAspectRatio: false,
           animation: false,
-          transitions: {{ active: {{ animation: {{ duration: 0 }} }} }},
-          layout: {{ padding: {{ top: 4, right: 6, left: 2, bottom: 0 }} }},
-          onHover: (evt, elements) => {{
+          layout: { padding: { top: 4, right: 6, left: 2, bottom: 0 } },
+          onHover: (evt, elements) => {
             if (elements && elements.length) hoverIdx = elements[0].index;
-            else if (evt && evt.x != null && charts[0].scales.x) {{
+            else if (evt && evt.x != null && charts[0].scales.x) {
               const v = charts[0].scales.x.getValueForPixel(evt.x);
               hoverIdx = Number.isFinite(v) ? Math.round(v) : null;
-            }}
-          }},
-          plugins: {{
-            legend: {{ display: false }},
-            tooltip: {{
-              enabled: true,
-              animation: false,
-              filter: (item) => item.raw != null
-            }}
-          }},
-          scales: {{
-            x: {{
-              min: 0,
-              max: WINDOW - 1,
-              ticks: {{
-                color: '#888', font: {{ size: 10 }},
-                maxRotation: 0, autoSkip: true, maxTicksLimit: 8
-              }},
-              grid: {{ display: false }}
-            }},
-            y: {{
-              min: 0,
-              max: Y_DEFAULT_MAX,
-              beginAtZero: true,
-              grace: 0,
-              ticks: {{
-                color: '#bbb',
-                font: {{ size: 11, weight: '600' }},
-                maxTicksLimit: 5,
-                padding: 4,
-                callback: (v) => Number(v).toFixed(v < 10 ? 1 : 0)
-              }},
-              grid: {{ color: '#2a2a2a' }}
-            }}
-          }}
-        }}
-      }});
-    }}
+            }
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: { enabled: true, animation: false, filter: (item) => item.raw != null,
+              callbacks: { label: (item) => item.raw == null ? '' : Number(item.raw).toFixed(2) } }
+          },
+          scales: {
+            x: { min: 0, max: WINDOW - 1, ticks: { color: '#888', font: { size: 10 }, maxRotation: 0, autoSkip: true, maxTicksLimit: 8 }, grid: { display: false } },
+            y: { min: 0, max: Y_DEFAULT_MAX, beginAtZero: true, ticks: { color: '#bbb', font: { size: 11, weight: '600' }, maxTicksLimit: 5, padding: 4,
+              callback: (v) => Number(v).toFixed(v < 10 ? 1 : 0) }, grid: { color: '#2a2a2a' } }
+          }
+        }
+      });
+    }
 
-    const chartIb = makeChart('c-ib', '#f59e0b');
-    const chartTv = makeChart('c-tv', '#3b82f6');
-    const charts = [chartIb, chartTv];
+    const charts = [
+      makeChart('c0', '#f59e0b'),
+      makeChart('c1', '#3b82f6'),
+      makeChart('c2', '#22c55e')
+    ];
 
-    function viewRange() {{
-      const x = chartIb.options.scales.x;
+    function viewRange() {
+      const x = charts[0].options.scales.x;
       let min = Number(x.min);
       let max = Number(x.max);
       if (!Number.isFinite(min)) min = 0;
       if (!Number.isFinite(max)) max = Math.max(0, pointCount - 1);
-      return {{ min, max, size: Math.max(1, max - min) }};
-    }}
-
-    function setView(min, max, updateBar = true) {{
-      if (pointCount <= 0) {{
-        for (const c of charts) {{
-          c.options.scales.x.min = 0;
-          c.options.scales.x.max = WINDOW - 1;
-        }}
+      return { min, max, size: Math.max(1, max - min) };
+    }
+    function setView(min, max, updateBar = true) {
+      if (pointCount <= 0) {
+        for (const c of charts) { c.options.scales.x.min = 0; c.options.scales.x.max = WINDOW - 1; }
         applyYScales();
         if (updateBar) syncScrollbar();
         for (const c of charts) c.update('none');
         return;
-      }}
+      }
       const last = pointCount - 1;
       let size = Math.max(MIN_RANGE - 1, max - min);
       size = Math.min(size, Math.max(0, last));
       min = clamp(min, 0, Math.max(0, last - size));
       max = min + size;
-      for (const c of charts) {{
-        c.options.scales.x.min = min;
-        c.options.scales.x.max = max;
-      }}
+      for (const c of charts) { c.options.scales.x.min = min; c.options.scales.x.max = max; }
       followLive = isToday() && max >= last - 0.51;
       applyYScales();
       if (updateBar) syncScrollbar();
       for (const c of charts) c.update('none');
-    }}
-
-    function showLastHour() {{
-      if (pointCount <= 0) {{
-        setView(0, WINDOW - 1);
-        return;
-      }}
+    }
+    function showLastHour() {
+      if (pointCount <= 0) { setView(0, WINDOW - 1); return; }
       if (pointCount <= WINDOW) setView(0, pointCount - 1);
       else setView(pointCount - WINDOW, pointCount - 1);
-    }}
-
-    function syncScrollbar() {{
+    }
+    function syncScrollbar() {
       if (syncingBar) return;
-      const {{ min, size }} = viewRange();
+      const { min, size } = viewRange();
       const last = Math.max(0, pointCount - 1);
       const viewW = hbar.clientWidth || 1;
       const total = Math.max(size + 1, last + 1);
@@ -382,148 +504,111 @@ def ticker_chart(ticker: str, day: Optional[str] = Query(None)):
       const maxStart = Math.max(0, last - size);
       hbar.scrollLeft = maxStart <= 0 ? 0 : (min / maxStart) * maxScroll;
       syncingBar = false;
-    }}
-
-    function lastFinite(arr) {{
-      for (let i = arr.length - 1; i >= 0; i--) {{
+    }
+    function lastFinite(arr) {
+      for (let i = arr.length - 1; i >= 0; i--) {
         if (arr[i] != null && Number.isFinite(arr[i])) return arr[i];
-      }}
+      }
       return null;
-    }}
-
-    function visibleMax(arr) {{
-      const {{ min, max }} = viewRange();
+    }
+    function visibleMax(arr) {
+      const { min, max } = viewRange();
       const i0 = Math.max(0, Math.floor(min));
       const i1 = Math.min(arr.length - 1, Math.ceil(max));
       let m = 0;
-      for (let i = i0; i <= i1; i++) {{
+      for (let i = i0; i <= i1; i++) {
         const v = arr[i];
         if (v != null && Number.isFinite(v) && v > m) m = v;
-      }}
+      }
       return m;
-    }}
-
-    function yAxisMax(arr) {{
-      const m = visibleMax(arr);
-      if (m > Y_DEFAULT_MAX) return m * Y_HEADROOM;
-      return Y_DEFAULT_MAX;
-    }}
-
-    function applyYScales() {{
-      const ib = chartIb.data.datasets[0].data || [];
-      const tv = chartTv.data.datasets[0].data || [];
-      chartIb.options.scales.y.min = 0;
-      chartTv.options.scales.y.min = 0;
-      chartIb.options.scales.y.max = yAxisMax(ib);
-      chartTv.options.scales.y.max = yAxisMax(tv);
-      // сбросить suggested*, чтобы Chart.js не раздувал шкалу
-      delete chartIb.options.scales.y.suggestedMax;
-      delete chartTv.options.scales.y.suggestedMax;
-    }}
-
-    function onWheel(e) {{
+    }
+    function applyYScales() {
+      for (const c of charts) {
+        const arr = c.data.datasets[0].data || [];
+        const m = visibleMax(arr);
+        c.options.scales.y.min = 0;
+        c.options.scales.y.max = m > Y_DEFAULT_MAX ? m * Y_HEADROOM : Y_DEFAULT_MAX;
+      }
+    }
+    function onWheel(e) {
       e.preventDefault();
       if (pointCount <= 0) return;
-      const {{ min, max, size }} = viewRange();
+      const { min, max, size } = viewRange();
       const last = pointCount - 1;
-      const focus = clamp(
-        hoverIdx != null ? hoverIdx : Math.round((min + max) / 2),
-        0, last
-      );
+      const focus = clamp(hoverIdx != null ? hoverIdx : Math.round((min + max) / 2), 0, last);
       const factor = e.deltaY < 0 ? 0.85 : 1.18;
       let newSize = clamp(size * factor, MIN_RANGE - 1, Math.max(MIN_RANGE - 1, last));
       const rel = size <= 0 ? 0.5 : (focus - min) / size;
       const newMin = focus - rel * newSize;
       setView(newMin, newMin + newSize);
-    }}
-
-    document.getElementById('c-ib').addEventListener('wheel', onWheel, {{ passive: false }});
-    document.getElementById('c-tv').addEventListener('wheel', onWheel, {{ passive: false }});
-
-    hbar.addEventListener('scroll', () => {{
+    }
+    for (const id of ['c0', 'c1', 'c2']) {
+      document.getElementById(id).addEventListener('wheel', onWheel, { passive: false });
+    }
+    hbar.addEventListener('scroll', () => {
       if (syncingBar) return;
-      const {{ size }} = viewRange();
+      const { size } = viewRange();
       const last = Math.max(0, pointCount - 1);
       const maxStart = Math.max(0, last - size);
       const maxScroll = Math.max(0, hbar.scrollWidth - hbar.clientWidth);
       const start = maxScroll <= 0 ? 0 : (hbar.scrollLeft / maxScroll) * maxStart;
       setView(start, start + size, false);
-    }});
+    });
 
-    async function refresh() {{
-      try {{
+    function setMeta(id, value, extra) {
+      const text = value == null ? '—' : value.toFixed(2);
+      document.getElementById(id).textContent = extra ? text + ' · ' + extra : text;
+    }
+
+    async function refresh() {
+      try {
         const day = dayInput.value || todayStr();
-        const r = await fetch(
-          '/api/t/' + encodeURIComponent(TICKER) + '?day=' + encodeURIComponent(day)
-        );
-        if (!r.ok) {{
-          pointCount = 0;
-          chartIb.data.labels = [];
-          chartTv.data.labels = [];
-          chartIb.data.datasets[0].data = [];
-          chartTv.data.datasets[0].data = [];
-          showLastHour();
-          document.getElementById('meta-ib').textContent = '—';
-          document.getElementById('meta-tv').textContent = '—';
-          return;
-        }}
+        const r = await fetch('/api/t/' + encodeURIComponent(TICKER) + '?day=' + encodeURIComponent(day));
+        if (!r.ok) throw new Error('api');
         const j = await r.json();
         const labels = j.labels || [];
-        const ib = (j.ib || []).map(v => (v == null ? null : Number(v)));
-        const tv = (j.tv || []).map(v => (v == null ? null : Number(v)));
+        const series = [j.rvol_5_90 || [], j.rvol_5_14 || [], j.rvol_session || []].map(
+          arr => arr.map(v => (v == null ? null : Number(v)))
+        );
         const prev = viewRange();
         pointCount = labels.length;
-
-        chartIb.data.labels = labels;
-        chartTv.data.labels = labels;
-        chartIb.data.datasets[0].data = ib;
-        chartTv.data.datasets[0].data = tv;
-
+        charts.forEach((c, i) => {
+          c.data.labels = labels;
+          c.data.datasets[0].data = series[i];
+        });
         const last = Math.max(0, pointCount - 1);
-        const prevSize = prev.size;
-        if (initialView || !labels.length) {{
-          // первый показ — последние WINDOW минут; дальше зум/скролл не сбрасываем
+        if (initialView || !labels.length) {
           showLastHour();
           initialView = false;
-        }} else if (followLive && isToday()) {{
-          // у живого края сохраняем ТЕКУЩИЙ размер окна (можно > WINDOW)
-          const size = Math.min(Math.max(prevSize, MIN_RANGE - 1), last);
+        } else if (followLive && isToday()) {
+          const size = Math.min(Math.max(prev.size, MIN_RANGE - 1), last);
           setView(last - size, last);
-        }} else {{
-          setView(prev.min, prev.min + prevSize);
-        }}
+        } else {
+          setView(prev.min, prev.min + prev.size);
+        }
         applyYScales();
         for (const c of charts) c.update('none');
         syncScrollbar();
-
-        const lastIb = lastFinite(ib);
-        const lastTv = lastFinite(tv);
-        document.getElementById('meta-ib').textContent =
-          lastIb == null ? '—' : lastIb.toFixed(2);
-        document.getElementById('meta-tv').textContent =
-          lastTv == null ? '—' : lastTv.toFixed(2);
-      }} catch (e) {{
-        document.getElementById('meta-ib').textContent = 'err';
-        document.getElementById('meta-tv').textContent = 'err';
-      }}
-    }}
-
-    function scheduleRefresh() {{
+        setMeta('meta-0', lastFinite(series[0]), (j.baseline_90 || 0) + ' дн.');
+        setMeta('meta-1', lastFinite(series[1]), (j.baseline_14 || 0) + ' дн.');
+        setMeta('meta-2', lastFinite(series[2]), (j.baseline_90 || 0) + ' дн.');
+      } catch (e) {
+        for (const id of ['meta-0', 'meta-1', 'meta-2']) document.getElementById(id).textContent = 'err';
+      }
+    }
+    function scheduleRefresh() {
       if (refreshTimer) clearInterval(refreshTimer);
       refreshTimer = null;
-      // live poll only for today; historical days are static
       if (!isToday()) return;
-      refreshTimer = setInterval(() => {{
-        // фоновые/свёрнутые вкладки не долбят API
+      refreshTimer = setInterval(() => {
         if (document.hidden) return;
         refresh();
-      }}, REFRESH_MS);
-    }}
-
-    document.addEventListener('visibilitychange', () => {{
+      }, REFRESH_MS);
+    }
+    document.addEventListener('visibilitychange', () => {
       if (!document.hidden && isToday()) refresh();
-    }});
-
+    });
+    __EXPORT_JS__
     refresh();
     scheduleRefresh();
   </script>
@@ -531,11 +616,75 @@ def ticker_chart(ticker: str, day: Optional[str] = Query(None)):
 </html>"""
 
 
+def _export_status() -> dict:
+    global _export_proc
+    with _export_lock:
+        proc = _export_proc
+        if proc is None:
+            return {"running": False, "returncode": None, "message": "", "started": None}
+        code = proc.poll()
+        tail = ""
+        if code is not None and EXPORT_LOG.exists():
+            try:
+                lines = EXPORT_LOG.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+                tail = " | ".join(lines[-3:])
+            except OSError:
+                tail = ""
+        return {
+            "running": code is None,
+            "returncode": code,
+            "started": _export_started,
+            "message": "идёт загрузка за сегодня…" if code is None else "",
+            "tail": tail[-300:],
+        }
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    tickers = list_tickers()
+    links = "".join(
+        f'<li><a class="tlink" href="/t/{t}" data-ticker="{t}">{t}</a></li>' for t in tickers
+    ) or "<li>(no tickers yet)</li>"
+    return (
+        INDEX_HTML.replace("__LINKS__", links)
+        .replace("__KEY__", DAY_STORAGE_KEY)
+        .replace("__EXPORT_JS__", EXPORT_JS)
+    )
+
+
+@app.get("/t/{ticker}", response_class=HTMLResponse)
+def ticker_chart(ticker: str, day: Optional[str] = Query(None)):
+    import html
+    import json
+
+    ticker = ticker.strip().upper()
+    parsed = _parse_day(day)
+    selected = parsed or _today_et()
+    latest = _latest_day(ticker)
+    page = (
+        TICKER_HTML.replace("__TICKER__", html.escape(ticker))
+        .replace("__TICKER_JSON__", json.dumps(ticker))
+        .replace("__DAY__", selected.isoformat())
+        .replace("__KEY__", DAY_STORAGE_KEY)
+        .replace("__HAS_URL_DAY__", "true" if parsed is not None else "false")
+        .replace("__REFRESH_MS__", str(REFRESH_MS))
+        .replace("__WINDOW__", str(WINDOW_MINUTES))
+        .replace("__LATEST_JSON__", json.dumps(latest))
+        .replace("__EXPORT_JS__", EXPORT_JS)
+    )
+    return page
+
+
 @app.get("/api/t/{ticker}")
 def api_ticker(ticker: str, day: Optional[str] = Query(None)):
     ticker = ticker.strip().upper()
-    selected = _parse_day(day)  # None → today in fetch_aligned_series
-    return fetch_aligned_series(ticker, day=selected)
+    selected = _parse_day(day)
+    if selected is None:
+        latest = _latest_day(ticker)
+        selected = date.fromisoformat(latest) if latest else _today_et()
+    if not DB_PATH.exists():
+        return JSONResponse({"ticker": ticker, "error": "rvol_volume.sqlite не найден"}, status_code=404)
+    return _series_for_day(ticker, selected)
 
 
 @app.get("/api/t/{ticker}/adjacent")
@@ -545,7 +694,37 @@ def api_adjacent(
     dir: str = Query("prev"),
 ):
     ticker = ticker.strip().upper()
-    selected = _parse_day(day) or date.today()
+    selected = _parse_day(day) or _today_et()
     direction = -1 if dir.strip().lower() in ("prev", "-1", "back") else 1
-    found = adjacent_day_with_data(ticker, selected, direction)
-    return {"ticker": ticker, "from": selected.isoformat(), "day": found.isoformat() if found else None}
+    found = adjacent_day(ticker, selected, direction)
+    return {"ticker": ticker, "from": selected.isoformat(), "day": found}
+
+
+@app.get("/api/export-today")
+def export_today_status():
+    return _export_status()
+
+
+@app.post("/api/export-today")
+def export_today_start():
+    global _export_proc, _export_started
+    with _export_lock:
+        if _export_proc is not None and _export_proc.poll() is None:
+            return {"running": True, "message": "загрузка за сегодня уже идёт"}
+        if not EXPORT_SCRIPT.exists():
+            return JSONResponse(
+                {"running": False, "message": f"нет файла {EXPORT_SCRIPT.name}"},
+                status_code=404,
+            )
+        log = open(EXPORT_LOG, "w", encoding="utf-8")
+        try:
+            _export_proc = subprocess.Popen(
+                [sys.executable, str(EXPORT_SCRIPT), "--today"],
+                cwd=str(APP_DIR),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            log.close()
+        _export_started = datetime.now().isoformat(timespec="seconds")
+    return {"running": True, "message": "запущена загрузка объёма за сегодня"}

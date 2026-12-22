@@ -6,7 +6,7 @@ RTH 1m volume → rvol_volume.sqlite.
 
 День качаем снова, если по тикеру в базе больше 0 и меньше 390 баров
 (обрыв, раннее закрытие). 0 баров — дня нет, тоже качаем.
-390 и больше — пропускаем. Текущий день ET не качаем.
+390 и больше — пропускаем. Текущий день ET не качаем, кроме запуска с --today.
 
 Тикеры без --symbol: QQQ + список из Лист2!L (tikers.py).
 
@@ -88,6 +88,11 @@ def _parse_args() -> argparse.Namespace:
         "--to-excel",
         action="store_true",
         help=f"Write last {EXCEL_DAYS} non-empty days from the db to a sheet named as the ticker",
+    )
+    p.add_argument(
+        "--today",
+        action="store_true",
+        help="Download only the current ET session, including a partial day",
     )
     return p.parse_args()
 
@@ -406,7 +411,7 @@ def main() -> None:
             return
 
         today = datetime.now(ET).date()
-        days = _session_days(today, args.days)
+        days = [today] if args.today else _session_days(today, args.days)
         if not days:
             raise SystemExit(f"Нет прошлых будней в окне {args.days} дней до {today.isoformat()}.")
         print(
