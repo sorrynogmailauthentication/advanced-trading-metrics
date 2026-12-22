@@ -215,18 +215,28 @@ INDEX_HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>RVOL</title>
 <style>
   body{font:12px system-ui;margin:8px;background:#111;color:#ddd}
-  a{color:#8ab4f8} ul{padding-left:16px;margin:4px 0}
+  a{color:#8ab4f8} ul{padding-left:16px;margin:4px 0;list-style:none}
+  li{display:flex;align-items:center;gap:6px;margin:2px 0}
+  li.hidden{display:none}
   button{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:3px;padding:4px 8px;cursor:pointer}
+  button.hide{padding:0 6px;font-size:11px;line-height:16px}
+  button.hide:hover{background:#3a3a3a;color:#fff}
   #export-status{color:#aaa;margin-left:8px}
+  #hidden-status{color:#888;margin-left:8px}
 </style></head>
 <body>
 <p>
   <button type="button" id="export-today">Загрузить объём за сегодня</button>
   <span id="export-status"></span>
 </p>
-<ul>__LINKS__</ul>
+<p>
+  <button type="button" id="unhide-all">Показать все</button>
+  <span id="hidden-status"></span>
+</p>
+<ul id="tickers">__LINKS__</ul>
 <script>
   const KEY = "__KEY__";
+  const HIDDEN_KEY = "rvol_hidden_tickers";
   function todayStr() {
     const d = new Date();
     return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
@@ -235,6 +245,42 @@ INDEX_HTML = """<!DOCTYPE html>
   for (const a of document.querySelectorAll('a.tlink')) {
     a.href = '/t/' + encodeURIComponent(a.dataset.ticker) + '?day=' + encodeURIComponent(saved);
   }
+
+  function loadHidden() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(HIDDEN_KEY) || '[]');
+      return new Set(Array.isArray(arr) ? arr : []);
+    } catch (e) {
+      return new Set();
+    }
+  }
+  function saveHidden(hidden) {
+    try { localStorage.setItem(HIDDEN_KEY, JSON.stringify([...hidden])); } catch (e) {}
+  }
+  function applyHidden() {
+    const hidden = loadHidden();
+    let count = 0;
+    for (const li of document.querySelectorAll('#tickers li[data-ticker]')) {
+      const isHidden = hidden.has(li.dataset.ticker);
+      li.classList.toggle('hidden', isHidden);
+      if (isHidden) count++;
+    }
+    document.getElementById('hidden-status').textContent = count ? 'скрыто: ' + count : '';
+    document.getElementById('unhide-all').disabled = count === 0;
+  }
+  for (const btn of document.querySelectorAll('button.hide')) {
+    btn.addEventListener('click', () => {
+      const hidden = loadHidden();
+      hidden.add(btn.dataset.ticker);
+      saveHidden(hidden);
+      applyHidden();
+    });
+  }
+  document.getElementById('unhide-all').addEventListener('click', () => {
+    saveHidden(new Set());
+    applyHidden();
+  });
+  applyHidden();
   __EXPORT_JS__
 </script>
 </body></html>"""
@@ -319,7 +365,7 @@ TICKER_HTML = r"""<!DOCTYPE html>
     .sym { font-weight: 700; color: #eee; font-size: 12px; }
     .meta { color: #aaa; font-size: 11px; }
     .box { flex: 1 1 auto; min-height: 0; position: relative; }
-    canvas { width: 100% !important; height: 100% !important; cursor: crosshair; }
+    canvas { width: 100% !important; height: 100% !important; cursor: none; }
     #hbar { flex: 0 0 14px; margin: 2px 2px 0 28px; overflow-x: auto; overflow-y: hidden; background: #1a1a1a; }
     #hbar::-webkit-scrollbar { height: 10px; }
     #hbar::-webkit-scrollbar-track { background: #1a1a1a; }
@@ -364,6 +410,116 @@ TICKER_HTML = r"""<!DOCTYPE html>
     let initialView = true;
     let pointCount = 0;
     let hoverIdx = null;
+    // Перекрестие в стиле TradingView: вертикаль общая для трёх графиков,
+    // горизонталь только на графике под курсором.
+    const cross = { active: null, index: null, y: null };
+    const metaExtra = { 'meta-0': '', 'meta-1': '', 'meta-2': '' };
+
+    function drawAxisLabel(ctx, text, cx, cy) {
+      ctx.font = '11px system-ui, sans-serif';
+      const w = ctx.measureText(text).width + 8;
+      const h = 16;
+      let x = cx - w / 2;
+      let y = cy - h / 2;
+      x = Math.max(0, Math.min(x, ctx.canvas.clientWidth - w));
+      y = Math.max(0, Math.min(y, ctx.canvas.clientHeight - h));
+      ctx.fillStyle = '#363a45';
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = '#d1d4dc';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, x + w / 2, y + h / 2 + 0.5);
+    }
+
+    const crosshairPlugin = {
+      id: 'tvCrosshair',
+      afterDraw(chart) {
+        if (cross.index == null || !chart.chartArea) return;
+        const area = chart.chartArea;
+        const xScale = chart.scales.x;
+        const yScale = chart.scales.y;
+        const px = xScale.getPixelForValue(cross.index);
+        if (!Number.isFinite(px) || px < area.left - 1 || px > area.right + 1) return;
+        const ctx = chart.ctx;
+        ctx.save();
+        ctx.strokeStyle = '#9598a1';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(px) + 0.5, area.top);
+        ctx.lineTo(Math.round(px) + 0.5, area.bottom);
+        ctx.stroke();
+
+        const hovered = chart === cross.active;
+        let py = null;
+        if (hovered && cross.y != null && cross.y >= area.top && cross.y <= area.bottom) {
+          py = cross.y;
+          ctx.beginPath();
+          ctx.moveTo(area.left, Math.round(py) + 0.5);
+          ctx.lineTo(area.right, Math.round(py) + 0.5);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+
+        const label = chart.data.labels && chart.data.labels[cross.index];
+        if (label != null) {
+          drawAxisLabel(ctx, String(label), px, area.bottom + (chart.height - area.bottom) / 2);
+        }
+        // Значение RVOL в минуте под курсором — сверху, на вертикальной линии,
+        // в том же виде, что и время снизу.
+        const point = chart.data.datasets[0] && chart.data.datasets[0].data[cross.index];
+        const valueText = point != null && Number.isFinite(Number(point)) ? Number(point).toFixed(2) : '—';
+        drawAxisLabel(ctx, valueText, px, area.top / 2);
+        ctx.restore();
+      }
+    };
+    Chart.register(crosshairPlugin);
+
+    function redrawCrosshair() {
+      for (const c of charts) c.draw();
+    }
+
+    function updateHoverMeta() {
+      charts.forEach((c, i) => {
+        const id = 'meta-' + i;
+        const arr = c.data.datasets[0].data || [];
+        let value = null;
+        if (cross.index != null && arr[cross.index] != null && Number.isFinite(arr[cross.index])) {
+          value = arr[cross.index];
+        } else {
+          value = lastFinite(arr);
+        }
+        setMeta(id, value, metaExtra[id]);
+      });
+    }
+
+    function clearCrosshair() {
+      cross.active = null;
+      cross.index = null;
+      cross.y = null;
+      hoverIdx = null;
+      updateHoverMeta();
+      redrawCrosshair();
+    }
+
+    function onCrosshairMove(chart, e) {
+      const rect = chart.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const area = chart.chartArea;
+      if (!area || x < area.left || x > area.right || y < area.top || y > area.bottom || pointCount <= 0) {
+        if (cross.index != null) clearCrosshair();
+        return;
+      }
+      let idx = Math.round(chart.scales.x.getValueForPixel(x));
+      idx = clamp(idx, 0, pointCount - 1);
+      cross.active = chart;
+      cross.index = idx;
+      cross.y = y;
+      hoverIdx = idx;
+      updateHoverMeta();
+      redrawCrosshair();
+    }
     let syncingBar = false;
     let refreshTimer = null;
     const hbar = document.getElementById('hbar');
@@ -425,13 +581,13 @@ TICKER_HTML = r"""<!DOCTYPE html>
 
     function makeChart(canvasId, color) {
       return new Chart(document.getElementById(canvasId), {
-        type: 'bar',
-        data: { labels: [], datasets: [{ data: [], backgroundColor: color, borderWidth: 0, barPercentage: 0.85, categoryPercentage: 0.9 }] },
+        type: 'line',
+        data: { labels: [], datasets: [{ data: [], borderColor: color, backgroundColor: color, borderWidth: 1.5, pointRadius: 0, pointHoverRadius: 3, tension: 0, spanGaps: false }] },
         options: {
           responsive: true,
           maintainAspectRatio: false,
           animation: false,
-          layout: { padding: { top: 4, right: 6, left: 2, bottom: 0 } },
+          layout: { padding: { top: 18, right: 6, left: 2, bottom: 0 } },
           onHover: (evt, elements) => {
             if (elements && elements.length) hoverIdx = elements[0].index;
             else if (evt && evt.x != null && charts[0].scales.x) {
@@ -441,8 +597,7 @@ TICKER_HTML = r"""<!DOCTYPE html>
           },
           plugins: {
             legend: { display: false },
-            tooltip: { enabled: true, animation: false, filter: (item) => item.raw != null,
-              callbacks: { label: (item) => item.raw == null ? '' : Number(item.raw).toFixed(2) } }
+            tooltip: { enabled: false }
           },
           scales: {
             x: { min: 0, max: WINDOW - 1, ticks: { color: '#888', font: { size: 10 }, maxRotation: 0, autoSkip: true, maxTicksLimit: 8 }, grid: { display: false } },
@@ -458,6 +613,11 @@ TICKER_HTML = r"""<!DOCTYPE html>
       makeChart('c1', '#3b82f6'),
       makeChart('c2', '#22c55e')
     ];
+
+    for (const c of charts) {
+      c.canvas.addEventListener('mousemove', (e) => onCrosshairMove(c, e));
+      c.canvas.addEventListener('mouseleave', clearCrosshair);
+    }
 
     function viewRange() {
       const x = charts[0].options.scales.x;
@@ -589,9 +749,11 @@ TICKER_HTML = r"""<!DOCTYPE html>
         applyYScales();
         for (const c of charts) c.update('none');
         syncScrollbar();
-        setMeta('meta-0', lastFinite(series[0]), (j.baseline_90 || 0) + ' дн.');
-        setMeta('meta-1', lastFinite(series[1]), (j.baseline_14 || 0) + ' дн.');
-        setMeta('meta-2', lastFinite(series[2]), (j.baseline_90 || 0) + ' дн.');
+        metaExtra['meta-0'] = (j.baseline_90 || 0) + ' дн.';
+        metaExtra['meta-1'] = (j.baseline_14 || 0) + ' дн.';
+        metaExtra['meta-2'] = (j.baseline_90 || 0) + ' дн.';
+        updateHoverMeta();
+        redrawCrosshair();
       } catch (e) {
         for (const id of ['meta-0', 'meta-1', 'meta-2']) document.getElementById(id).textContent = 'err';
       }
@@ -641,9 +803,15 @@ def _export_status() -> dict:
 
 @app.get("/", response_class=HTMLResponse)
 def index():
+    import html
+
     tickers = list_tickers()
     links = "".join(
-        f'<li><a class="tlink" href="/t/{t}" data-ticker="{t}">{t}</a></li>' for t in tickers
+        f'<li data-ticker="{html.escape(t, quote=True)}">'
+        f'<a class="tlink" href="/t/{html.escape(t, quote=True)}" data-ticker="{html.escape(t, quote=True)}">{html.escape(t)}</a>'
+        f'<button type="button" class="hide" data-ticker="{html.escape(t, quote=True)}" title="Скрыть {html.escape(t, quote=True)}">скрыть</button>'
+        f'</li>'
+        for t in tickers
     ) or "<li>(no tickers yet)</li>"
     return (
         INDEX_HTML.replace("__LINKS__", links)
