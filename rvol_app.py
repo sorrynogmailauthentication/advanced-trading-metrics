@@ -631,7 +631,8 @@ TICKER_HTML = r"""<!DOCTYPE html>
     .sym { font-weight: 700; color: #eee; font-size: 12px; }
     .meta { color: #aaa; font-size: 11px; }
     .box { flex: 1 1 auto; min-height: 0; position: relative; }
-    canvas { width: 100% !important; height: 100% !important; cursor: none; }
+    canvas { width: 100% !important; height: 100% !important; cursor: grab; touch-action: none; user-select: none; }
+    canvas.dragging { cursor: grabbing; }
     #hbar { flex: 0 0 14px; margin: 2px 2px 0 28px; overflow-x: auto; overflow-y: hidden; background: #1a1a1a; }
     #hbar::-webkit-scrollbar { height: 10px; }
     #hbar::-webkit-scrollbar-track { background: #1a1a1a; }
@@ -963,9 +964,36 @@ TICKER_HTML = r"""<!DOCTYPE html>
     ];
     const charts = priceCharts.concat(rvolCharts);
 
+    let drag = null;
+    function onPanDown(chart, e) {
+      if (e.button !== 0 || pointCount <= 0) return;
+      const { min, size } = viewRange();
+      drag = { chart, pointerId: e.pointerId, startX: e.clientX, startMin: min, size };
+      chart.canvas.classList.add('dragging');
+      chart.canvas.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    }
+    function onPanMove(chart, e) {
+      if (drag && drag.chart === chart && drag.pointerId === e.pointerId) {
+        const area = chart.chartArea;
+        const width = area ? Math.max(1, area.right - area.left) : Math.max(1, chart.canvas.clientWidth);
+        const shift = -((e.clientX - drag.startX) / width) * drag.size;
+        setView(drag.startMin + shift, drag.startMin + shift + drag.size);
+      }
+      onCrosshairMove(chart, e);
+    }
+    function onPanUp(chart, e) {
+      if (!drag || drag.chart !== chart || drag.pointerId !== e.pointerId) return;
+      drag = null;
+      chart.canvas.classList.remove('dragging');
+      if (chart.canvas.hasPointerCapture(e.pointerId)) chart.canvas.releasePointerCapture(e.pointerId);
+    }
     for (const c of charts) {
-      c.canvas.addEventListener('mousemove', (e) => onCrosshairMove(c, e));
-      c.canvas.addEventListener('mouseleave', clearCrosshair);
+      c.canvas.addEventListener('pointerdown', (e) => onPanDown(c, e));
+      c.canvas.addEventListener('pointermove', (e) => onPanMove(c, e));
+      c.canvas.addEventListener('pointerup', (e) => onPanUp(c, e));
+      c.canvas.addEventListener('pointercancel', (e) => onPanUp(c, e));
+      c.canvas.addEventListener('pointerleave', () => { if (!drag) clearCrosshair(); });
     }
 
     function viewRange() {
@@ -1249,7 +1277,8 @@ QQQ_HTML = r"""<!DOCTYPE html>
     .sym { font-weight: 700; color: #eee; font-size: 12px; }
     .meta { color: #aaa; font-size: 11px; }
     .box { flex: 1 1 auto; min-height: 0; position: relative; }
-    canvas { width: 100% !important; height: 100% !important; cursor: none; }
+    canvas { width: 100% !important; height: 100% !important; cursor: grab; touch-action: none; user-select: none; }
+    canvas.dragging { cursor: grabbing; }
     #hbar { flex: 0 0 14px; margin: 2px 2px 0 28px; overflow-x: auto; overflow-y: hidden; background: #1a1a1a; }
     #hbar::-webkit-scrollbar { height: 10px; }
     #hbar::-webkit-scrollbar-track { background: #1a1a1a; }
@@ -1502,9 +1531,36 @@ QQQ_HTML = r"""<!DOCTYPE html>
       updateHoverMeta();
       redrawCrosshair();
     }
+    let drag = null;
+    function onPanDown(chart, e) {
+      if (e.button !== 0 || pointCount <= 0) return;
+      const { min, size } = viewRange();
+      drag = { chart, pointerId: e.pointerId, startX: e.clientX, startMin: min, size };
+      chart.canvas.classList.add('dragging');
+      chart.canvas.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    }
+    function onPanMove(chart, e) {
+      if (drag && drag.chart === chart && drag.pointerId === e.pointerId) {
+        const area = chart.chartArea;
+        const width = area ? Math.max(1, area.right - area.left) : Math.max(1, chart.canvas.clientWidth);
+        const shift = -((e.clientX - drag.startX) / width) * drag.size;
+        setView(drag.startMin + shift, drag.startMin + shift + drag.size);
+      }
+      onCrosshairMove(chart, e);
+    }
+    function onPanUp(chart, e) {
+      if (!drag || drag.chart !== chart || drag.pointerId !== e.pointerId) return;
+      drag = null;
+      chart.canvas.classList.remove('dragging');
+      if (chart.canvas.hasPointerCapture(e.pointerId)) chart.canvas.releasePointerCapture(e.pointerId);
+    }
     for (const c of charts) {
-      c.canvas.addEventListener('mousemove', (e) => onCrosshairMove(c, e));
-      c.canvas.addEventListener('mouseleave', clearCrosshair);
+      c.canvas.addEventListener('pointerdown', (e) => onPanDown(c, e));
+      c.canvas.addEventListener('pointermove', (e) => onPanMove(c, e));
+      c.canvas.addEventListener('pointerup', (e) => onPanUp(c, e));
+      c.canvas.addEventListener('pointercancel', (e) => onPanUp(c, e));
+      c.canvas.addEventListener('pointerleave', () => { if (!drag) clearCrosshair(); });
     }
 
     function viewRange() {
