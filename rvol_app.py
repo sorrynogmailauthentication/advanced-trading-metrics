@@ -404,8 +404,8 @@ INDEX_HTML = """<!DOCTYPE html>
   a:hover{text-decoration:underline}
   button{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:3px;padding:2px 8px;cursor:pointer;font:inherit;line-height:1.1}
   .toolbar{display:flex;align-items:center;gap:8px;margin:0 0 4px}
-  table{border-collapse:collapse;margin:0;min-width:520px}
-  th,td{border:1px solid #333;padding:0 4px;text-align:left;vertical-align:middle;line-height:1;box-sizing:border-box}
+  table{border-collapse:collapse;margin:0;width:max-content}
+  th,td{border:1px solid #333;padding:0 4px;text-align:left;vertical-align:middle;line-height:1;box-sizing:border-box;width:1%;white-space:nowrap}
   th{background:#1c1c1c;color:#bbb;font-weight:600}
   tbody tr:nth-child(even){background:#161616}
   tbody tr:hover{background:#1e1e1e}
