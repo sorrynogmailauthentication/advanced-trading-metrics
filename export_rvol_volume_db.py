@@ -1,5 +1,8 @@
 """
 RTH 1m volume → rvol_volume.sqlite.
+Downloads also store 1-minute open, high, low, and close in minute_price
+for QQQ and every other ticker in the list.
+--to-excel does not request or write prices.
 
 День качаем снова, если по тикеру в базе больше 0 и меньше 390 баров
 (обрыв, раннее закрытие). 0 баров — дня нет, тоже качаем.
@@ -122,6 +125,20 @@ def _db() -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS minute_price (
+            symbol TEXT NOT NULL,
+            session_date TEXT NOT NULL,
+            minute TEXT NOT NULL,
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            PRIMARY KEY (symbol, session_date, minute)
+        )
+        """
+    )
     conn.commit()
     return conn
 
@@ -130,6 +147,17 @@ def _bar_count(conn: sqlite3.Connection, symbol: str, session_day: date) -> int:
     row = conn.execute(
         """
         SELECT COUNT(*) FROM minute_volume
+        WHERE symbol = ? AND session_date = ?
+        """,
+        (symbol, session_day.isoformat()),
+    ).fetchone()
+    return int(row[0])
+
+
+def _price_count(conn: sqlite3.Connection, symbol: str, session_day: date) -> int:
+    row = conn.execute(
+        """
+        SELECT COUNT(*) FROM minute_price
         WHERE symbol = ? AND session_date = ?
         """,
         (symbol, session_day.isoformat()),
@@ -156,6 +184,30 @@ def _replace_day(
         [
             (symbol, day, minute.strftime("%H:%M"), vol)
             for minute, vol in sorted(volume.items())
+        ],
+    )
+    conn.commit()
+
+
+def _replace_prices(
+    conn: sqlite3.Connection,
+    symbol: str,
+    session_day: date,
+    prices: dict[dtime, tuple[float, float, float, float]],
+) -> None:
+    day = session_day.isoformat()
+    conn.execute(
+        "DELETE FROM minute_price WHERE symbol = ? AND session_date = ?",
+        (symbol, day),
+    )
+    conn.executemany(
+        """
+        INSERT INTO minute_price (symbol, session_date, minute, open, high, low, close)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (symbol, day, minute.strftime("%H:%M"), open_, high, low, close)
+            for minute, (open_, high, low, close) in sorted(prices.items())
         ],
     )
     conn.commit()
@@ -199,13 +251,13 @@ def _session_days(today: date, lookback_days: int) -> list[date]:
     return days
 
 
-def _fetch_day_volume(
+def _fetch_day_bars(
     ib: IB,
     contract,
     session_day: date,
     *,
     is_today: bool,
-) -> dict[dtime, float]:
+) -> tuple[dict[dtime, float], dict[dtime, tuple[float, float, float, float]]]:
     end_dt = _ib_end_datetime(session_day, is_today=is_today)
     last_err: Exception | None = None
     bars = None
@@ -234,7 +286,7 @@ def _fetch_day_volume(
             last_err = e
             # Error 162 "HMDS query returned no data" — у тикера нет баров за этот день.
             if "returned no data" in str(e).lower():
-                return {}
+                return {}, {}
             if attempt == 1 and "pacing" in str(e).lower():
                 print("pacing, waiting 60s...")
                 time.sleep(60)
@@ -243,15 +295,24 @@ def _fetch_day_volume(
     if last_err is not None:
         raise last_err
 
-    out: dict[dtime, float] = {}
+    volume: dict[dtime, float] = {}
+    prices: dict[dtime, tuple[float, float, float, float]] = {}
     for bar in bars or []:
         key = _norm_bar_ts(bar.date)
         if key.date() != session_day:
             continue
         if not (RTH_START <= key.time() <= RTH_END):
             continue
-        out[key.time()] = float(bar.volume)
-    return out
+        volume[key.time()] = float(bar.volume)
+        open_, high, low, close = (
+            float(bar.open),
+            float(bar.high),
+            float(bar.low),
+            float(bar.close),
+        )
+        if min(open_, high, low, close) > 0:
+            prices[key.time()] = (open_, high, low, close)
+    return volume, prices
 
 
 def _fill_symbol(
@@ -267,7 +328,8 @@ def _fill_symbol(
     skip_pace = False
     for i, day in enumerate(days):
         have = _bar_count(conn, symbol, day)
-        if have >= FULL_DAY_BARS:
+        have_prices = _price_count(conn, symbol, day)
+        if have >= FULL_DAY_BARS and have_prices >= FULL_DAY_BARS:
             print(f"  {day.isoformat()} skip ({have} bars)")
             continue
         # После "HMDS query returned no data" следующий запрос без паузы PACE_SEC.
@@ -275,14 +337,19 @@ def _fill_symbol(
             time.sleep(PACE_SEC)
         skip_pace = False
         requested += 1
-        why = "fetch" if have == 0 else f"refetch, have {have}"
+        if have >= FULL_DAY_BARS:
+            why = f"prices, have {have_prices}"
+        elif have == 0:
+            why = "fetch"
+        else:
+            why = f"refetch, have {have}"
         print(
             f"  [{i + 1}/{len(days)}] {day.isoformat()} {why} ...",
             end=" ",
             flush=True,
         )
         try:
-            day_vol = _fetch_day_volume(
+            day_vol, day_prices = _fetch_day_bars(
                 ib, contract, day, is_today=(day == today)
             )
         except TimeoutError as e:
@@ -299,6 +366,11 @@ def _fill_symbol(
             continue
         print(f"{len(day_vol)} bars")
         _replace_day(conn, symbol, day, day_vol)
+        if day_prices:
+            _replace_prices(conn, symbol, day, day_prices)
+            print(f"    prices {len(day_prices)}")
+        else:
+            print("    prices missing")
 
 
 def _sheet(name: str):
