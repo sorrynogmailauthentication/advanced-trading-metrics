@@ -197,7 +197,7 @@ def _series_for_day(symbol: str, selected: date) -> dict:
 
 
 def adjacent_day(symbol: str, selected: date, direction: int) -> Optional[str]:
-    days = _price_days(symbol) if symbol == "QQQ" else sorted(_load_days(symbol))
+    days = sorted(set(_load_days(symbol)) | set(_price_days(symbol)))
     key = selected.isoformat()
     if direction < 0:
         prev = [d for d in days if d < key]
@@ -288,32 +288,32 @@ def _break_side(broke_up: bool, broke_down: bool) -> str:
     return "none"
 
 
-def _qqq_indicators(selected: date) -> dict:
-    days = _load_prices("QQQ")
+def _price_indicators(symbol: str, selected: date) -> dict:
+    days = _load_prices(symbol)
     selected_key = selected.isoformat()
     current = days.get(selected_key)
     empty = {
-        "ticker": "QQQ",
+        "ticker": symbol,
         "day": selected_key,
         "labels": [],
         "pct": [],
         "upper": [],
         "lower": [],
         "candles": [],
-        "error": "no QQQ prices for this day",
+        "error": f"no {symbol} prices for this day",
     }
     if not current or current[0] is None:
         return empty
 
     prior_keys = [day for day in sorted(days) if day < selected_key]
     if not prior_keys:
-        empty["error"] = "no previous QQQ session"
+        empty["error"] = f"no previous {symbol} session"
         return empty
     prev_key = prior_keys[-1]
     prev = days[prev_key]
     prev_bars = [bar for bar in prev if bar is not None]
     if not prev_bars:
-        empty["error"] = "no previous QQQ session"
+        empty["error"] = f"no previous {symbol} session"
         return empty
 
     day_open = current[0][0]
@@ -375,7 +375,7 @@ def _qqq_indicators(selected: date) -> dict:
             broke_band_down = True
 
     return {
-        "ticker": "QQQ",
+        "ticker": symbol,
         "day": selected_key,
         "prev_day": prev_key,
         "labels": labels,
@@ -399,26 +399,49 @@ def _qqq_indicators(selected: date) -> dict:
 INDEX_HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>RVOL</title>
 <style>
-  body{font:12px system-ui;margin:8px;background:#111;color:#ddd}
-  a{color:#8ab4f8} ul{padding-left:16px;margin:4px 0;list-style:none}
-  li{display:flex;align-items:center;gap:6px;margin:2px 0}
-  li.hidden{display:none}
-  button{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:3px;padding:4px 8px;cursor:pointer}
-  button.hide{padding:0 6px;font-size:11px;line-height:16px}
+  body{font:16px/1.1 system-ui;margin:6px;background:#111;color:#ddd}
+  a{color:#8ab4f8;font-weight:600;text-decoration:none}
+  a:hover{text-decoration:underline}
+  button{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:3px;padding:2px 8px;cursor:pointer;font:inherit;line-height:1.1}
+  .toolbar{display:flex;align-items:center;gap:8px;margin:0 0 4px}
+  table{border-collapse:collapse;margin:0;min-width:520px}
+  th,td{border:1px solid #333;padding:0 4px;text-align:left;vertical-align:middle;line-height:1;box-sizing:border-box}
+  th{background:#1c1c1c;color:#bbb;font-weight:600}
+  tbody tr:nth-child(even){background:#161616}
+  tbody tr:hover{background:#1e1e1e}
+  tr.hidden{display:none}
+  td.hide-cell{width:1%;white-space:nowrap}
+  button.hide{padding:0 6px;font-size:0.9em;line-height:1;height:auto}
   button.hide:hover{background:#3a3a3a;color:#fff}
-  #export-status{color:#aaa;margin-left:8px}
-  #hidden-status{color:#888;margin-left:8px}
+  #export-status{color:#aaa}
+  #hidden-status{color:#888}
+  #break-day{color:#aaa}
+  label.brk{display:inline-flex;align-items:center;gap:4px;color:#888}
+  label.brk input{pointer-events:none;width:1em;height:1em;margin:0}
+  label.brk.up{color:#22c55e}
+  label.brk.down{color:#ef4444}
+  label.brk.both{color:#f59e0b}
+  label.brk.missing{color:#666}
 </style></head>
 <body>
-<p>
+<div class="toolbar">
   <button type="button" id="export-today">Загрузить объём за сегодня</button>
-  <span id="export-status"></span>
-</p>
-<p>
   <button type="button" id="unhide-all">Показать все</button>
+  <span id="export-status"></span>
   <span id="hidden-status"></span>
-</p>
-<ul id="tickers">__LINKS__</ul>
+  <span id="break-day"></span>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Hide</th>
+      <th>Ticker</th>
+      <th>Yesterday range</th>
+      <th>% bands</th>
+    </tr>
+  </thead>
+  <tbody id="tickers">__LINKS__</tbody>
+</table>
 <script>
   const KEY = "__KEY__";
   const HIDDEN_KEY = "rvol_hidden_tickers";
@@ -442,16 +465,39 @@ INDEX_HTML = """<!DOCTYPE html>
   function saveHidden(hidden) {
     try { localStorage.setItem(HIDDEN_KEY, JSON.stringify([...hidden])); } catch (e) {}
   }
+  function fitTable() {
+    const rows = [...document.querySelectorAll('#tickers tr[data-ticker]')];
+    const head = document.querySelector('thead tr');
+    for (const row of [head, ...rows]) row.style.height = '';
+    for (const cell of document.querySelectorAll('th, td')) cell.style.height = '';
+    document.body.style.fontSize = '';
+    for (const btn of document.querySelectorAll('button.hide')) btn.style.height = '';
+    const visible = rows.filter(row => !row.classList.contains('hidden'));
+    if (!visible.length) return;
+    const last = visible[visible.length - 1];
+    if (last.getBoundingClientRect().bottom <= window.innerHeight - 2 && document.documentElement.scrollHeight <= window.innerHeight + 1) return;
+    const top = head.getBoundingClientRect().top;
+    const rowH = Math.max(12, Math.floor((window.innerHeight - top - 6) / (visible.length + 1)));
+    let fontPx = Math.min(16, Math.max(11, rowH - 3));
+    const overflows = () => visible[visible.length - 1].getBoundingClientRect().bottom > window.innerHeight - 2 || document.documentElement.scrollHeight > window.innerHeight + 1;
+    while (fontPx >= 11) {
+      document.body.style.fontSize = fontPx + 'px';
+      if (!overflows()) break;
+      fontPx -= 1;
+    }
+  }
   function applyHidden() {
     const hidden = loadHidden();
     let count = 0;
-    for (const li of document.querySelectorAll('#tickers li[data-ticker]')) {
-      const isHidden = hidden.has(li.dataset.ticker);
-      li.classList.toggle('hidden', isHidden);
+    for (const row of document.querySelectorAll('#tickers tr[data-ticker]')) {
+      const isHidden = hidden.has(row.dataset.ticker);
+      row.classList.toggle('hidden', isHidden);
       if (isHidden) count++;
     }
     document.getElementById('hidden-status').textContent = count ? 'скрыто: ' + count : '';
     document.getElementById('unhide-all').disabled = count === 0;
+    for (const btn of document.querySelectorAll('button.hide')) btn.style.height = '';
+    fitTable();
   }
   for (const btn of document.querySelectorAll('button.hide')) {
     btn.addEventListener('click', () => {
@@ -466,6 +512,34 @@ INDEX_HTML = """<!DOCTYPE html>
     applyHidden();
   });
   applyHidden();
+  window.addEventListener('resize', fitTable);
+  function breakLabel(kind, side) {
+    if (side === 'missing') return kind + ': no prices';
+    if (side === 'up') return kind + ': up';
+    if (side === 'down') return kind + ': down';
+    if (side === 'both') return kind + ': both';
+    return kind + ': no';
+  }
+  function applyBreaks(payload) {
+    const day = payload.day || '';
+    document.getElementById('break-day').textContent = day ? 'breaks for ' + day : '';
+    const byTicker = {};
+    for (const row of payload.tickers || []) byTicker[row.ticker] = row;
+    for (const tr of document.querySelectorAll('#tickers tr[data-ticker]')) {
+      const row = byTicker[tr.dataset.ticker] || { range_break: 'missing', band_break: 'missing' };
+      for (const kind of ['range', 'band']) {
+        const side = row[kind + '_break'] || 'missing';
+        const label = tr.querySelector('label.brk.' + kind);
+        if (!label) continue;
+        label.className = 'brk ' + kind + ' ' + side;
+        label.querySelector('input').checked = side === 'up' || side === 'down' || side === 'both';
+        label.querySelector('span').textContent = breakLabel(kind === 'range' ? 'range' : 'bands', side);
+      }
+    }
+  }
+  fetch('/api/breaks').then(r => r.json()).then(applyBreaks).catch(() => {
+    document.getElementById('break-day').textContent = 'breaks unavailable';
+  });
   __EXPORT_JS__
 </script>
 </body></html>"""
@@ -523,7 +597,7 @@ TICKER_HTML = r"""<!DOCTYPE html>
     html, body { width: 100%; height: 100%; overflow: hidden; background: #111; color: #ccc; }
     body { font: 12px/1.2 system-ui, sans-serif; }
     #wrap {
-      width: 440px; height: 560px;
+      width: 440px; height: 100%;
       display: flex; flex-direction: column;
       padding: 2px 6px 4px 2px;
     }
@@ -545,6 +619,13 @@ TICKER_HTML = r"""<!DOCTYPE html>
       border-radius: 3px; height: 18px; font: 11px system-ui; padding: 0 4px; color-scheme: dark;
     }
     #export-status { color: #888; font-size: 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    #flags { flex: 0 0 auto; display: flex; flex-direction: column; gap: 2px; padding: 2px 2px 4px; }
+    .flag { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #bbb; }
+    .flag input { pointer-events: none; }
+    .flag.green { color: #22c55e; }
+    .flag.red { color: #ef4444; }
+    .flag.neutral, .flag.pending, .flag.none { color: #aaa; }
+    .flag.both { color: #f59e0b; }
     .pane { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
     .head { display: flex; justify-content: space-between; align-items: baseline; flex: 0 0 16px; padding: 0 2px; }
     .sym { font-weight: 700; color: #eee; font-size: 12px; }
@@ -568,9 +649,18 @@ TICKER_HTML = r"""<!DOCTYPE html>
       <button type="button" id="export-today" title="python export_rvol_volume_db.py --today">Сегодня</button>
       <span id="export-status"></span>
     </div>
+    <div id="flags">
+      <label class="flag pending" id="flag-green"><input type="checkbox" disabled><span>First 6 × 5m: …</span></label>
+      <label class="flag none" id="flag-range"><input type="checkbox" disabled><span>Half of prior range: …</span></label>
+      <label class="flag none" id="flag-band"><input type="checkbox" disabled><span>% bands: …</span></label>
+    </div>
     <div class="pane">
-      <div class="head"><span class="sym">__TICKER__ · 5 мин / 90 сессий</span><span class="meta" id="meta-0">…</span></div>
-      <div class="box"><canvas id="c0"></canvas></div>
+      <div class="head"><span class="sym">__TICKER__ · % from open</span><span class="meta" id="meta-p0">…</span></div>
+      <div class="box"><canvas id="p0"></canvas></div>
+    </div>
+    <div class="pane">
+      <div class="head"><span class="sym">__TICKER__ · 1 min</span><span class="meta" id="meta-p1">…</span></div>
+      <div class="box"><canvas id="p1"></canvas></div>
     </div>
     <div class="pane">
       <div class="head"><span class="sym">__TICKER__ · 5 мин / 14 сессий</span><span class="meta" id="meta-1">…</span></div>
@@ -598,7 +688,7 @@ TICKER_HTML = r"""<!DOCTYPE html>
     // Перекрестие в стиле TradingView: вертикаль общая для трёх графиков,
     // горизонталь только на графике под курсором.
     const cross = { active: null, index: null, y: null };
-    const metaExtra = { 'meta-0': '', 'meta-1': '', 'meta-2': '' };
+    const metaExtra = { 'meta-1': '', 'meta-2': '' };
 
     function drawAxisLabel(ctx, text, cx, cy) {
       ctx.font = '11px system-ui, sans-serif';
@@ -653,7 +743,8 @@ TICKER_HTML = r"""<!DOCTYPE html>
         // Значение RVOL в минуте под курсором — сверху, на вертикальной линии,
         // в том же виде, что и время снизу.
         const point = chart.data.datasets[0] && chart.data.datasets[0].data[cross.index];
-        const valueText = point != null && Number.isFinite(Number(point)) ? Number(point).toFixed(2) : '—';
+        const suffix = chart.canvas.id === 'p0' ? '%' : '';
+        const valueText = point != null && Number.isFinite(Number(point)) ? Number(point).toFixed(2) + suffix : '—';
         drawAxisLabel(ctx, valueText, px, area.top / 2);
         ctx.restore();
       }
@@ -665,8 +756,8 @@ TICKER_HTML = r"""<!DOCTYPE html>
     }
 
     function updateHoverMeta() {
-      charts.forEach((c, i) => {
-        const id = 'meta-' + i;
+      rvolCharts.forEach((c) => {
+        const id = 'meta-' + c.canvas.id.slice(1);
         const arr = c.data.datasets[0].data || [];
         let value = null;
         if (cross.index != null && arr[cross.index] != null && Number.isFinite(arr[cross.index])) {
@@ -676,6 +767,12 @@ TICKER_HTML = r"""<!DOCTYPE html>
         }
         setMeta(id, value, metaExtra[id]);
       });
+      const pct = priceCharts[0].data.datasets[0].data || [];
+      const close = priceCharts[1].data.datasets[0].data || [];
+      const pctVal = cross.index != null && pct[cross.index] != null ? pct[cross.index] : lastFinite(pct);
+      const closeVal = cross.index != null && close[cross.index] != null ? close[cross.index] : lastFinite(close);
+      document.getElementById('meta-p0').textContent = pctVal == null ? '—' : Number(pctVal).toFixed(2) + '%';
+      document.getElementById('meta-p1').textContent = closeVal == null ? '—' : Number(closeVal).toFixed(2);
     }
 
     function clearCrosshair() {
@@ -793,11 +890,78 @@ TICKER_HTML = r"""<!DOCTYPE html>
       });
     }
 
-    const charts = [
-      makeChart('c0', '#f59e0b'),
+    let candles = [];
+    const candlePlugin = {
+      id: 'priceCandles',
+      afterDatasetsDraw(chart) {
+        if (chart.canvas.id !== 'p1' || !chart.chartArea) return;
+        const area = chart.chartArea;
+        const xScale = chart.scales.x;
+        const yScale = chart.scales.y;
+        const ctx = chart.ctx;
+        const span = Math.max(1, Number(xScale.max) - Number(xScale.min));
+        const slot = (area.right - area.left) / span;
+        const width = Math.max(1, Math.min(7, slot * 0.62));
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
+        ctx.clip();
+        for (let i = 0; i < candles.length; i++) {
+          const bar = candles[i];
+          if (!bar) continue;
+          const px = xScale.getPixelForValue(i);
+          if (px < area.left - width || px > area.right + width) continue;
+          const up = bar.c >= bar.o;
+          ctx.strokeStyle = up ? '#22c55e' : '#ef4444';
+          ctx.fillStyle = up ? '#22c55e' : '#ef4444';
+          ctx.beginPath();
+          ctx.moveTo(Math.round(px) + 0.5, yScale.getPixelForValue(bar.h));
+          ctx.lineTo(Math.round(px) + 0.5, yScale.getPixelForValue(bar.l));
+          ctx.stroke();
+          const top = yScale.getPixelForValue(Math.max(bar.o, bar.c));
+          const bot = yScale.getPixelForValue(Math.min(bar.o, bar.c));
+          ctx.fillRect(px - width / 2, top, width, Math.max(1, bot - top));
+        }
+        ctx.restore();
+      }
+    };
+    Chart.register(candlePlugin);
+
+    function priceChart(canvasId, datasets) {
+      return new Chart(document.getElementById(canvasId), {
+        type: 'line',
+        data: { labels: [], datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          layout: { padding: { top: 18, right: 6, left: 2, bottom: 0 } },
+          plugins: { legend: { display: false }, tooltip: { enabled: false } },
+          scales: {
+            x: { min: 0, max: WINDOW - 1, ticks: { color: '#888', font: { size: 10 }, maxRotation: 0, autoSkip: true, maxTicksLimit: 8 }, grid: { display: false } },
+            y: { ticks: { color: '#bbb', font: { size: 11, weight: '600' }, maxTicksLimit: 5, padding: 4, callback: (v) => Number(v).toFixed(2) }, grid: { color: '#2a2a2a' } }
+          }
+        }
+      });
+    }
+
+    const priceCharts = [
+      priceChart('p0', [
+        { data: [], borderColor: '#f59e0b', borderWidth: 1.5, pointRadius: 0, tension: 0, spanGaps: false },
+        { data: [], borderColor: '#22c55e', borderWidth: 1, pointRadius: 0, tension: 0, spanGaps: false },
+        { data: [], borderColor: '#ef4444', borderWidth: 1, pointRadius: 0, tension: 0, spanGaps: false }
+      ]),
+      priceChart('p1', [
+        { data: [], borderColor: 'transparent', borderWidth: 0, pointRadius: 0, tension: 0 },
+        { data: [], borderColor: '#22c55e', borderWidth: 1, borderDash: [4, 3], pointRadius: 0, tension: 0 },
+        { data: [], borderColor: '#ef4444', borderWidth: 1, borderDash: [4, 3], pointRadius: 0, tension: 0 }
+      ])
+    ];
+    const rvolCharts = [
       makeChart('c1', '#3b82f6'),
       makeChart('c2', '#22c55e')
     ];
+    const charts = priceCharts.concat(rvolCharts);
 
     for (const c of charts) {
       c.canvas.addEventListener('mousemove', (e) => onCrosshairMove(c, e));
@@ -867,12 +1031,46 @@ TICKER_HTML = r"""<!DOCTYPE html>
       }
       return m;
     }
+    function visibleExtent(chart) {
+      const { min, max } = viewRange();
+      const i0 = Math.max(0, Math.floor(min));
+      const i1 = Math.min(Math.max(0, pointCount - 1), Math.ceil(max));
+      let lo = Infinity, hi = -Infinity;
+      const consider = (v) => {
+        if (v == null || !Number.isFinite(Number(v))) return;
+        const n = Number(v);
+        if (n < lo) lo = n;
+        if (n > hi) hi = n;
+      };
+      if (chart.canvas.id === 'p1') {
+        for (let i = i0; i <= i1; i++) {
+          const bar = candles[i];
+          if (!bar) continue;
+          consider(bar.l); consider(bar.h);
+        }
+        consider(chart.data.datasets[1].data[0]);
+        consider(chart.data.datasets[2].data[0]);
+      } else {
+        for (const ds of chart.data.datasets) {
+          for (let i = i0; i <= i1; i++) consider(ds.data[i]);
+        }
+      }
+      if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { min: 0, max: 1 };
+      if (lo === hi) { lo -= 0.1; hi += 0.1; }
+      const pad = (hi - lo) * 0.08;
+      return { min: lo - pad, max: hi + pad };
+    }
     function applyYScales() {
-      for (const c of charts) {
+      for (const c of rvolCharts) {
         const arr = c.data.datasets[0].data || [];
         const m = visibleMax(arr);
         c.options.scales.y.min = 0;
         c.options.scales.y.max = m > Y_DEFAULT_MAX ? m * Y_HEADROOM : Y_DEFAULT_MAX;
+      }
+      for (const c of priceCharts) {
+        const ext = visibleExtent(c);
+        c.options.scales.y.min = ext.min;
+        c.options.scales.y.max = ext.max;
       }
     }
     function onWheel(e) {
@@ -887,7 +1085,7 @@ TICKER_HTML = r"""<!DOCTYPE html>
       const newMin = focus - rel * newSize;
       setView(newMin, newMin + newSize);
     }
-    for (const id of ['c0', 'c1', 'c2']) {
+    for (const id of ['p0', 'p1', 'c1', 'c2']) {
       document.getElementById(id).addEventListener('wheel', onWheel, { passive: false });
     }
     hbar.addEventListener('scroll', () => {
@@ -905,43 +1103,101 @@ TICKER_HTML = r"""<!DOCTYPE html>
       document.getElementById(id).textContent = extra ? text + ' · ' + extra : text;
     }
 
+    function setFlag(id, tone, checked, text) {
+      const el = document.getElementById(id);
+      el.className = 'flag ' + tone;
+      el.querySelector('input').checked = checked;
+      el.querySelector('span').textContent = text;
+    }
+    function breakText(side) {
+      if (side === 'up') return 'broke up';
+      if (side === 'down') return 'broke down';
+      if (side === 'both') return 'broke up and down';
+      return 'did not break';
+    }
+    function applyFlags(j) {
+      if (!j || j.error) {
+        setFlag('flag-green', 'pending', false, 'First 6 × 5m: no prices');
+        setFlag('flag-range', 'none', false, 'Half of prior range: no prices');
+        setFlag('flag-band', 'none', false, '% bands: no prices');
+        return;
+      }
+      const g = j.green || {};
+      const greenText = 'First 6 × 5m green: ' + (g.green == null ? '—' : g.green) + '/' + (g.complete || 0);
+      setFlag('flag-green', g.tone || 'pending', g.tone === 'green', greenText);
+      const range = j.range_break || 'none';
+      const rangeTone = range === 'up' ? 'green' : range === 'down' ? 'red' : range;
+      setFlag('flag-range', rangeTone, range !== 'none', 'Half of prior range: ' + breakText(range));
+      const band = j.band_break || 'none';
+      const bandTone = band === 'up' ? 'green' : band === 'down' ? 'red' : band;
+      setFlag('flag-band', bandTone, band !== 'none', '% bands: ' + breakText(band));
+    }
+    function applyPrices(j) {
+      const labels = (j && j.labels) || [];
+      candles = (j && j.candles) || [];
+      priceCharts[0].data.labels = labels;
+      priceCharts[0].data.datasets[0].data = ((j && j.pct) || []).map(v => v == null ? null : Number(v));
+      priceCharts[0].data.datasets[1].data = ((j && j.upper) || []).map(v => v == null ? null : Number(v));
+      priceCharts[0].data.datasets[2].data = ((j && j.lower) || []).map(v => v == null ? null : Number(v));
+      const closes = candles.map(bar => bar ? Number(bar.c) : null);
+      const up = labels.map(() => j && j.line_up != null ? Number(j.line_up) : null);
+      const down = labels.map(() => j && j.line_down != null ? Number(j.line_down) : null);
+      priceCharts[1].data.labels = labels;
+      priceCharts[1].data.datasets[0].data = closes;
+      priceCharts[1].data.datasets[1].data = up;
+      priceCharts[1].data.datasets[2].data = down;
+      applyFlags(j);
+      return labels.length;
+    }
+
     async function refresh() {
+      const day = dayInput.value || todayStr();
+      const prev = viewRange();
+      let rvolLabels = 0;
+      let priceLabels = 0;
       try {
-        const day = dayInput.value || todayStr();
         const r = await fetch('/api/t/' + encodeURIComponent(TICKER) + '?day=' + encodeURIComponent(day));
         if (!r.ok) throw new Error('api');
         const j = await r.json();
         const labels = j.labels || [];
-        const series = [j.rvol_5_90 || [], j.rvol_5_14 || [], j.rvol_session || []].map(
+        const series = [j.rvol_5_14 || [], j.rvol_session || []].map(
           arr => arr.map(v => (v == null ? null : Number(v)))
         );
-        const prev = viewRange();
-        pointCount = labels.length;
-        charts.forEach((c, i) => {
+        rvolLabels = labels.length;
+        rvolCharts.forEach((c, i) => {
           c.data.labels = labels;
           c.data.datasets[0].data = series[i];
         });
-        const last = Math.max(0, pointCount - 1);
-        if (initialView || !labels.length) {
-          showLastHour();
-          initialView = false;
-        } else if (followLive && isToday()) {
-          const size = Math.min(Math.max(prev.size, MIN_RANGE - 1), last);
-          setView(last - size, last);
-        } else {
-          setView(prev.min, prev.min + prev.size);
-        }
-        applyYScales();
-        for (const c of charts) c.update('none');
-        syncScrollbar();
-        metaExtra['meta-0'] = (j.baseline_90 || 0) + ' дн.';
         metaExtra['meta-1'] = (j.baseline_14 || 0) + ' дн.';
         metaExtra['meta-2'] = (j.baseline_90 || 0) + ' дн.';
-        updateHoverMeta();
-        redrawCrosshair();
       } catch (e) {
-        for (const id of ['meta-0', 'meta-1', 'meta-2']) document.getElementById(id).textContent = 'err';
+        for (const id of ['meta-1', 'meta-2']) document.getElementById(id).textContent = 'err';
       }
+      try {
+        const r = await fetch('/api/t/' + encodeURIComponent(TICKER) + '/prices?day=' + encodeURIComponent(day));
+        const j = r.ok ? await r.json() : { error: 'api' };
+        priceLabels = applyPrices(j);
+      } catch (e) {
+        priceLabels = applyPrices({ error: 'api' });
+        document.getElementById('meta-p0').textContent = 'err';
+        document.getElementById('meta-p1').textContent = 'err';
+      }
+      pointCount = Math.max(rvolLabels, priceLabels);
+      const last = Math.max(0, pointCount - 1);
+      if (initialView || !pointCount) {
+        showLastHour();
+        initialView = false;
+      } else if (followLive && isToday()) {
+        const size = Math.min(Math.max(prev.size, MIN_RANGE - 1), last);
+        setView(last - size, last);
+      } else {
+        setView(prev.min, prev.min + prev.size);
+      }
+      applyYScales();
+      for (const c of charts) c.update('none');
+      syncScrollbar();
+      updateHoverMeta();
+      redrawCrosshair();
     }
     function scheduleRefresh() {
       if (refreshTimer) clearInterval(refreshTimer);
@@ -1473,12 +1729,14 @@ def index():
 
     tickers = list_tickers()
     links = "".join(
-        f'<li data-ticker="{html.escape(t, quote=True)}">'
-        f'<a class="tlink" href="/t/{html.escape(t, quote=True)}" data-ticker="{html.escape(t, quote=True)}">{html.escape(t)}</a>'
-        f'<button type="button" class="hide" data-ticker="{html.escape(t, quote=True)}" title="Скрыть {html.escape(t, quote=True)}">скрыть</button>'
-        f'</li>'
+        f'<tr data-ticker="{html.escape(t, quote=True)}">'
+        f'<td class="hide-cell"><button type="button" class="hide" data-ticker="{html.escape(t, quote=True)}" title="Hide {html.escape(t, quote=True)}">Hide</button></td>'
+        f'<td><a class="tlink" href="/t/{html.escape(t, quote=True)}" data-ticker="{html.escape(t, quote=True)}">{html.escape(t)}</a></td>'
+        f'<td><label class="brk range missing"><input type="checkbox" disabled><span>range: …</span></label></td>'
+        f'<td><label class="brk band missing"><input type="checkbox" disabled><span>bands: …</span></label></td>'
+        f'</tr>'
         for t in tickers
-    ) or "<li>(no tickers yet)</li>"
+    ) or '<tr><td colspan="4">(no tickers yet)</td></tr>'
     return (
         INDEX_HTML.replace("__LINKS__", links)
         .replace("__KEY__", DAY_STORAGE_KEY)
@@ -1494,21 +1752,10 @@ def ticker_chart(ticker: str, day: Optional[str] = Query(None)):
     ticker = ticker.strip().upper()
     parsed = _parse_day(day)
     selected = parsed or _today_et()
-    if ticker == "QQQ":
-        latest = _latest_price_day("QQQ")
-        if parsed is None and latest:
-            selected = date.fromisoformat(latest)
-        page = (
-            QQQ_HTML.replace("__DAY__", selected.isoformat())
-            .replace("__KEY__", DAY_STORAGE_KEY)
-            .replace("__HAS_URL_DAY__", "true" if parsed is not None else "false")
-            .replace("__REFRESH_MS__", str(REFRESH_MS))
-            .replace("__WINDOW__", str(WINDOW_MINUTES))
-            .replace("__LATEST_JSON__", json.dumps(latest))
-            .replace("__EXPORT_JS__", EXPORT_JS)
-        )
-        return page
-    latest = _latest_day(ticker)
+    latest_candidates = [d for d in (_latest_day(ticker), _latest_price_day(ticker)) if d]
+    latest = max(latest_candidates) if latest_candidates else None
+    if parsed is None and latest:
+        selected = date.fromisoformat(latest)
     page = (
         TICKER_HTML.replace("__TICKER__", html.escape(ticker))
         .replace("__TICKER_JSON__", json.dumps(ticker))
@@ -1523,18 +1770,61 @@ def ticker_chart(ticker: str, day: Optional[str] = Query(None)):
     return page
 
 
+def _break_day() -> date:
+    today = _today_et()
+    latest = None
+    if DB_PATH.exists():
+        with _connect() as conn:
+            row = conn.execute("SELECT MAX(session_date) FROM minute_price").fetchone()
+            if row and row[0]:
+                latest = date.fromisoformat(row[0])
+            has_today = conn.execute(
+                "SELECT 1 FROM minute_price WHERE session_date = ? LIMIT 1",
+                (today.isoformat(),),
+            ).fetchone()
+            if has_today:
+                return today
+    return latest or today
+
+
+@app.get("/api/breaks")
+def api_breaks(day: Optional[str] = Query(None)):
+    selected = _parse_day(day) or _break_day()
+    rows = []
+    for ticker in list_tickers():
+        try:
+            info = _price_indicators(ticker, selected)
+        except sqlite3.Error:
+            info = {"error": "db"}
+        if info.get("error"):
+            rows.append({"ticker": ticker, "range_break": "missing", "band_break": "missing"})
+        else:
+            rows.append({
+                "ticker": ticker,
+                "range_break": info.get("range_break") or "none",
+                "band_break": info.get("band_break") or "none",
+            })
+    return {"day": selected.isoformat(), "tickers": rows}
+
+
 @app.get("/api/qqq")
 def api_qqq(day: Optional[str] = Query(None)):
+    return api_prices("QQQ", day)
+
+
+@app.get("/api/t/{ticker}/prices")
+def api_prices(ticker: str, day: Optional[str] = Query(None)):
+    ticker = ticker.strip().upper()
     selected = _parse_day(day)
     if selected is None:
-        latest = _latest_price_day("QQQ")
+        latest = _latest_price_day(ticker) or _latest_day(ticker)
         selected = date.fromisoformat(latest) if latest else _today_et()
     if not DB_PATH.exists():
-        return JSONResponse({"ticker": "QQQ", "error": "rvol_volume.sqlite not found"}, status_code=404)
+        return JSONResponse({"ticker": ticker, "error": "rvol_volume.sqlite not found"}, status_code=404)
     try:
-        return _qqq_indicators(selected)
+        return _price_indicators(ticker, selected)
     except sqlite3.Error as e:
-        return JSONResponse({"ticker": "QQQ", "error": str(e)}, status_code=500)
+        return JSONResponse({"ticker": ticker, "error": str(e)}, status_code=500)
 
 
 @app.get("/api/t/{ticker}")
